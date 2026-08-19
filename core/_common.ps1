@@ -75,6 +75,19 @@ function Get-VideoInfo {
   $frames = 0
   if ($v.PSObject.Properties.Name -contains 'nb_frames' -and $v.nb_frames) { $frames = [int]$v.nb_frames }
 
+  # nb_frames is an MP4/MOV container field; Matroska does not store it, so
+  # every OBS-style .mkv probed as frames=0 and was wrongly rejected by the
+  # "single frame" gate. When it is absent, estimate from duration x
+  # avg_frame_rate. Verification never trusts this value - it counts REAL
+  # decoded frames (Count-DecodedFrames) - so the estimate only feeds the
+  # survey gate and progress totals.
+  if ($frames -le 1 -and $dur -gt 0 -and
+      $v.PSObject.Properties.Name -contains 'avg_frame_rate' -and
+      $v.avg_frame_rate -match '^(\d+)/(\d+)$' -and [int]$Matches[2] -ne 0) {
+    $rate = [double]$Matches[1] / [double]$Matches[2]
+    if ($rate -gt 0) { $frames = [int][math]::Round($dur * $rate) }
+  }
+
   $avgFps = if ($dur -gt 0 -and $frames -gt 0) { [math]::Round($frames / $dur, 3) } else { 0 }
 
   $capFps = $null
