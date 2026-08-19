@@ -173,6 +173,13 @@ function Get-CommonTailArgs {
        map_metadata + movflags: carries creation_time, GPS, com.samsung.* tags
        faststart             : moves the moov atom up front for smooth playback #>
   @('-c:a','copy',
+    # copyinkf: 2020-era OBS .mkv writes AAC packets with NO keyframe flag, and
+    # ffmpeg streamcopy silently drops every unflagged packet while waiting for
+    # a keyframe that never comes -- the output archives were losing their
+    # entire audio track (caught by the audio-md5 verify gate, 2026-08-18).
+    # For normally-flagged sources every audio packet is a keyframe, so this
+    # is a no-op there; it only applies to copied streams, never re-encodes.
+    '-copyinkf',
     '-fps_mode','passthrough',
     '-video_track_timescale','90000',
     '-map_metadata','0',
@@ -391,8 +398,15 @@ function Get-AudioStreamMd5 {
   param([Parameter(Mandatory)][string]$Path)
   $r = Invoke-FFmpegCapture -Arguments @(
           '-hide_banner','-nostdin','-v','error','-i',$Path,
-          '-map','0:a:0','-c','copy','-f','md5','-')
-  if ($r.Text -match 'MD5=([0-9a-fA-F]+)') { return $Matches[1].ToLower() }
+          '-map','0:a:0','-c','copy','-copyinkf','-f','md5','-')
+  if ($r.Text -match 'MD5=([0-9a-fA-F]+)') {
+    $md5 = $Matches[1].ToLower()
+    # d41d8cd9... is the md5 of ZERO BYTES: the muxer ran but no packet reached
+    # it. Treating it as a real hash would let two empty streams compare equal
+    # and false-PASS a file whose audio was silently dropped. No audio = null.
+    if ($md5 -eq 'd41d8cd98f00b204e9800998ecf8427e') { return $null }
+    return $md5
+  }
   return $null
 }
 
