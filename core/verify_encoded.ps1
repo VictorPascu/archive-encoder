@@ -46,13 +46,15 @@ $ErrorActionPreference = 'Stop'
 if (-not (Test-Path -LiteralPath $EncDir)) { throw "Encoded dir not found: $EncDir" }
 if (-not $ManifestOut) { $ManifestOut = Join-Path (Split-Path $EncDir -Parent) 'manifest-encoded.csv' }
 
-$srcFiles = @(Get-ChildItem -LiteralPath $SourceDir -File -Filter $Filter | Sort-Object Name)
+# -Force: a hidden source file is still a source file; without it verification
+# would silently report on a smaller set than was encoded.
+$srcFiles = @(Get-ChildItem -LiteralPath $SourceDir -File -Filter $Filter -Force | Sort-Object Name)
 if ($Names) { $srcFiles = @($srcFiles | Where-Object { $Names -contains $_.Name }) }
 if ($srcFiles.Count -eq 0) { throw "No files matching '$Filter' in $SourceDir" }
 
 if ($OnlyExisting) {
   $before = $srcFiles.Count
-  $srcFiles = @($srcFiles | Where-Object { Test-Path -LiteralPath (Join-Path $EncDir $_.Name) })
+  $srcFiles = @($srcFiles | Where-Object { Test-Path -LiteralPath (Get-EncodedPath -EncDir $EncDir -SourceName $_.Name) })
   $pending = $before - $srcFiles.Count
   if ($pending) { Write-Host ("  ({0} source file(s) not encoded yet -- skipped as pending)" -f $pending) -ForegroundColor DarkGray }
   if ($srcFiles.Count -eq 0) { throw "None of the selected files have been encoded yet" }
@@ -76,7 +78,7 @@ $n = 0
 
 foreach ($sf in $srcFiles) {
   $n++
-  $encPath = Join-Path $EncDir $sf.Name
+  $encPath = Get-EncodedPath -EncDir $EncDir -SourceName $sf.Name
 
   Write-Host ("[{0,2}/{1}] {2,-24} " -f $n, $srcFiles.Count, $sf.Name) -NoNewline
 
@@ -211,6 +213,11 @@ foreach ($sf in $srcFiles) {
     }
   }
 
+  # A faithful encode that is BIGGER than its source is still faithful, so this
+  # is a warning rather than a failure -- but a caller swapping it in would pay
+  # quality and space for nothing, so it must never pass silently.
+  if ($oi.Bytes -ge $si.Bytes) { $warns.Add("not_smaller_than_source($([math]::Round($oi.Bytes / [double]$si.Bytes, 2))x)") }
+
   $verdict = if ($fails.Count -gt 0) { 'FAIL' } elseif ($warns.Count -gt 0) { 'PASS_WARN' } else { 'PASS' }
   $ratio   = if ($oi.Bytes -gt 0) { [math]::Round($si.Bytes / $oi.Bytes, 2) } else { $null }
 
@@ -246,8 +253,15 @@ $rows | Export-Csv -LiteralPath $ManifestOut -NoTypeInformation -Encoding utf8
 $pass  = @($rows | Where-Object verdict -eq 'PASS')
 $warn  = @($rows | Where-Object verdict -eq 'PASS_WARN')
 $fail  = @($rows | Where-Object verdict -eq 'FAIL')
-$srcTot = ($rows | Measure-Object src_bytes -Sum).Sum
-$outTot = ($rows | Where-Object out_bytes | Measure-Object out_bytes -Sum).Sum
+# Measure-Object over an EMPTY pipeline returns nothing at all, and reading .Sum
+# from nothing is a terminating error under Set-StrictMode -Version Latest. That
+# is not hypothetical: when every output is missing, out_bytes is null on every
+# row, the Where-Object empties the pipeline, and the verifier used to die in its
+# own summary -- on exactly the run whose report mattered most.
+$srcMeasure = @($rows | Measure-Object src_bytes -Sum)
+$outMeasure = @($rows | Where-Object out_bytes | Measure-Object out_bytes -Sum)
+$srcTot = if ($srcMeasure.Count) { $srcMeasure[0].Sum } else { 0 }
+$outTot = if ($outMeasure.Count) { $outMeasure[0].Sum } else { 0 }
 
 Write-Host ""
 Write-Host "==================== PHASE 3 RESULT ====================" -ForegroundColor Cyan

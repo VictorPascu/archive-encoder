@@ -81,11 +81,18 @@ function Get-VideoInfo {
   # avg_frame_rate. Verification never trusts this value - it counts REAL
   # decoded frames (Count-DecodedFrames) - so the estimate only feeds the
   # survey gate and progress totals.
+  # FramesEstimated marks the result as an ESTIMATE, not a count. duration x
+  # avg_frame_rate lands within a frame or two of the truth, which is fine for a
+  # survey gate but fatal to any exact comparison: a 2h18m .mkv estimated at
+  # 353,702 against a stream that decodes 353,700 made encode_batch re-encode
+  # the whole file on every resume (~6 h wasted, 2026-08-25). Callers comparing
+  # frame counts must consult this flag -- see Test-FrameParity.
+  $framesEstimated = $false
   if ($frames -le 1 -and $dur -gt 0 -and
       $v.PSObject.Properties.Name -contains 'avg_frame_rate' -and
       $v.avg_frame_rate -match '^(\d+)/(\d+)$' -and [int]$Matches[2] -ne 0) {
     $rate = [double]$Matches[1] / [double]$Matches[2]
-    if ($rate -gt 0) { $frames = [int][math]::Round($dur * $rate) }
+    if ($rate -gt 0) { $frames = [int][math]::Round($dur * $rate); $framesEstimated = $true }
   }
 
   $avgFps = if ($dur -gt 0 -and $frames -gt 0) { [math]::Round($frames / $dur, 3) } else { 0 }
@@ -116,6 +123,7 @@ function Get-VideoInfo {
     PixFmt       = $v.pix_fmt
     ColorTransfer= $(if ($v.PSObject.Properties.Name -contains 'color_transfer') { $v.color_transfer } else { '' })
     Frames       = $frames
+    FramesEstimated = $framesEstimated
     Duration     = $dur
     AvgFps       = $avgFps
     CaptureFps   = $capFps
@@ -244,7 +252,14 @@ function Invoke-Vmaf {
   if (-not $LogPath) { $LogPath = Join-Path $env:TEMP ("vmaf_" + [guid]::NewGuid().ToString('N') + ".json") }
   $model   = if ($Model) { $Model } else { Get-VmafModel }
   $logEsc  = ConvertTo-FilterPath $LogPath
-  if ($Threads -le 0) { $Threads = [Math]::Max(1, [Environment]::ProcessorCount - 2) }
+  if ($Threads -le 0) {
+    # ARCHIVE_ENCODER_VMAF_THREADS caps libvmaf without editing call sites --
+    # at the default (cores-2 = 14 of 16 here) a verification sweep visibly
+    # chokes the desktop. Set it to 4-6 for a background-mannered sweep.
+    $envCap = $env:ARCHIVE_ENCODER_VMAF_THREADS
+    if ($envCap -and [int]$envCap -gt 0) { $Threads = [int]$envCap }
+    else { $Threads = [Math]::Max(1, [Environment]::ProcessorCount - 2) }
+  }
 
   $trim = if ($EndFrame -gt 0) { "trim=start_frame=$StartFrame`:end_frame=$EndFrame," }
           elseif ($StartFrame -gt 0) { "trim=start_frame=$StartFrame," }
@@ -325,6 +340,72 @@ function Get-DecodedFrameCount {
   $m = [regex]::Matches($r.Text, 'frame=\s*(\d+)')
   if ($m.Count) { return [int]$m[$m.Count-1].Groups[1].Value }
   return -1
+}
+
+function Test-FrameParity {
+  <# Does an output hold every frame of its source?
+
+     The fast path compares container frame counts. They disagree for two
+     legitimate reasons, and BOTH must be resolved by decoding rather than by
+     rejecting the encode:
+       * OBS-style recordings claim one more frame than the stream decodes --
+         the final packet, cut mid-GOP when recording stops, yields no
+         displayable frame.
+       * Matroska stores no nb_frames at all, so the source count is an
+         ESTIMATE (duration x avg_frame_rate, see Get-VideoInfo) that lands a
+         frame or two off. Demanding exact equality against an estimate made
+         encode_batch discard and re-encode complete .mkv outputs on every
+         resume.
+
+     A decode is expensive, so it is spent only when the gap is small enough to
+     be metadata noise (<=0.5% of the frame count, floor 4). A genuinely
+     truncated encode fails fast and cheaply.
+
+     Returns @{ Ok=[bool]; Note=[string]; DecodedFrames=[int] } -- Note is
+     human-readable provenance for the log, empty when the fast path settled it. #>
+  param(
+    [Parameter(Mandatory)]$SourceInfo,   # from Get-VideoInfo
+    [Parameter(Mandatory)]$OutputInfo    # from Get-VideoInfo
+  )
+  if ($OutputInfo.Frames -eq $SourceInfo.Frames) {
+    return @{ Ok = $true; Note = ''; DecodedFrames = -1 }
+  }
+  $gap = [math]::Abs($OutputInfo.Frames - $SourceInfo.Frames)
+  $tol = [math]::Max(4, [int][math]::Ceiling($SourceInfo.Frames * 0.005))
+  if ($gap -gt $tol) {
+    return @{ Ok = $false; Note = "gap $gap frames exceeds tolerance $tol -- not metadata noise"; DecodedFrames = -1 }
+  }
+  $decoded = Get-DecodedFrameCount -Path $SourceInfo.Path
+  if ($decoded -ge 0 -and $OutputInfo.Frames -eq $decoded) {
+    $why = if ($SourceInfo.FramesEstimated) { 'container stores no frame count, estimate was' } else { 'container claims' }
+    return @{ Ok = $true; DecodedFrames = $decoded
+              Note = " ($why $($SourceInfo.Frames), stream decodes to $decoded -- encode complete)" }
+  }
+  return @{ Ok = $false; DecodedFrames = $decoded
+            Note = "source decodes to $decoded, output holds $($OutputInfo.Frames)" }
+}
+
+# --------------------------------------------------------- source <-> encode
+function Get-EncodedPath {
+  <# Where the encode of a given source file lives.
+
+     Outputs are ALWAYS .mp4: the encoder writes an MP4 stream, and naming it
+     after the source extension produced files like "recording.mkv" that are
+     actually MP4 (11 of them in the 2026-08-25 run). Players cope; an archive
+     and any tool that trusts extensions do not.
+
+     Trees encoded before that change kept the source extension, so when the
+     canonical .mp4 is absent and a legacy same-name file is present, the legacy
+     path is returned -- existing archives keep verifying without a re-encode. #>
+  param(
+    [Parameter(Mandatory)][string]$EncDir,
+    [Parameter(Mandatory)][string]$SourceName   # leaf name, e.g. 'clip.mkv'
+  )
+  $canonical = Join-Path $EncDir ([IO.Path]::GetFileNameWithoutExtension($SourceName) + '.mp4')
+  if (Test-Path -LiteralPath $canonical) { return $canonical }
+  $legacy = Join-Path $EncDir $SourceName
+  if ($legacy -ne $canonical -and (Test-Path -LiteralPath $legacy)) { return $legacy }
+  return $canonical
 }
 
 # ------------------------------------------------------------- chroma fidelity

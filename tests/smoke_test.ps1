@@ -13,10 +13,12 @@
 #>
 
 [CmdletBinding()]
-param([string]$WorkDir = "$PSScriptRoot\smoke")
+# $PSScriptRoot is EMPTY in param defaults under `powershell -File` -- resolve in the body.
+param([string]$WorkDir = '')
 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\..\core\_common.ps1"
+if (-not $WorkDir) { $WorkDir = Join-Path $PSScriptRoot 'smoke' }
 
 if (-not (Test-Path -LiteralPath $WorkDir)) { New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null }
 

@@ -44,7 +44,7 @@ foreach ($tier in @('important','regular')) {
 
   foreach ($v in $videos) {
     $rel = $v.FullName.Substring($srcRoot.Length).TrimStart('\')
-    $enc = Join-Path (Join-Path $outRoot $tier) $rel
+    $enc = Get-EncodedPath -EncDir (Split-Path (Join-Path (Join-Path $outRoot $tier) $rel) -Parent) -SourceName $v.Name
     Write-Host ("  {0,-42} " -f $rel) -NoNewline
 
     if (-not (Test-Path -LiteralPath $enc)) {
