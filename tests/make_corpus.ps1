@@ -10,10 +10,12 @@
 #>
 
 [CmdletBinding()]
-param([string]$Corpus = "$PSScriptRoot\corpus")
+# $PSScriptRoot is EMPTY in param defaults under `powershell -File` -- resolve in the body.
+param([string]$Corpus = '')
 
 $ErrorActionPreference = 'Continue'
 . "$PSScriptRoot\..\core\_common.ps1"
+if (-not $Corpus) { $Corpus = Join-Path $PSScriptRoot 'corpus' }
 
 if (-not (Test-Path -LiteralPath $Corpus)) { New-Item -ItemType Directory -Path $Corpus -Force | Out-Null }
 

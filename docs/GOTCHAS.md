@@ -59,3 +59,40 @@ encoded into the pipeline; this ledger exists so they never get re-discovered.
     both gates. The verifier therefore also computes per-plane chroma SSIM
     (same index pairing as #1), with the desaturation planted as a permanent
     negative-control case.
+13. **A frame count from a Matroska container is an ESTIMATE, and exact
+    comparisons against it never hold.** MKV stores no `nb_frames`, so
+    `Get-VideoInfo` derives one from `duration x avg_frame_rate` (flagged as
+    `FramesEstimated`). A 2h18m capture estimated 353,702 against a stream that
+    decodes 353,700 - close enough for a survey, fatal to `-eq`. The resume
+    check used to demand equality and therefore re-encoded that complete file
+    from scratch on every restart: about six hours burned on one file. Compare
+    through `Test-FrameParity`, which falls back to a real decode when, and only
+    when, the gap is small enough to be metadata noise.
+14. **`Get-ChildItem` without `-Force` silently omits hidden and system files**,
+    while 7-Zip archives them - so any count-based comparison between a tree and
+    an archive of that tree disagrees for a reason nothing in the output
+    explains. Cost five failed re-pack gates (`95010 != 76731`) before the cause
+    was found, and hidden `.git` directories had survived a "strip caches" pass
+    that enumerated without `-Force`. Related: a 7-Zip `-slt` listing marks a
+    directory with `D` anywhere in the attribute string (`D`, `HD`, ...), so
+    testing only its first character counts hidden directories as files.
+15. **Schedule the largest files first.** In one 878-file batch a single 2h18m
+    1440p60 capture held more frames than the other 877 combined. Encoded last,
+    it turned every phase into a multi-hour tail behind an ETA computed from
+    file counts - meaningless when file sizes span four orders of magnitude.
+    `encode_batch.ps1 -Order Size` (the default) puts the heavy, failure-prone
+    work at the front, and progress is measured in frames.
+16. **An encode BIGGER than its source is a valid encode and a bad trade.**
+    Already-efficient sources (24 `.webm` files in one run, one at 0.87x) grow
+    under re-encoding: quality spent, no space saved. Reporting plain "OK"
+    invites a caller to swap the larger file in, so `encode_batch` reports
+    `OK_NOT_SMALLER` and the verifier raises `not_smaller_than_source` - a
+    warning, never a failure, because the file itself is faithful. Keep the
+    original.
+17. **A verification pass that only writes its results at the end is not
+    resumable, however resumable the encode was.** `confirm_deep` held every
+    result in memory for hours; an interrupt at hour two lost all of it, with
+    nothing on disk to restart from. It now appends each verdict to
+    `encoded_outputs/confirm-ledger.csv` as it goes, so the unit of lost work is
+    one file. Judge any long pass here by the same question: *if the machine
+    dies right now, what does the next run have to redo?*

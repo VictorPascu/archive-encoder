@@ -1,7 +1,8 @@
 <#
   Drop-folder driver: encodes sources/important (x265 slow CRF 22, CPU) and
-  sources/regular (NVENC HEVC q30, GPU), mirroring any subfolder structure into
-  encoded_outputs/<tier>/.
+  sources/regular (NVENC HEVC q24, GPU), mirroring any subfolder structure into
+  encoded_outputs/<tier>/. Both qualities are overridable: -ImportantQuality,
+  -RegularQuality.
 
   Thin orchestration over encode_batch.ps1 -- every safety property is inherited:
   resumable (re-run any time; finished files are skipped), .part staging, frame
@@ -21,6 +22,12 @@
 param(
   [string]$RepoRoot = '',
   [switch]$Parallel,
+  # Tier quality, overridable without editing this file. Driving a whole corpus
+  # at a different q used to mean bypassing run_encode.ps1 and calling
+  # encode_batch.ps1 per directory by hand, which is exactly what a q24 rescue
+  # of 520 files had to do on 2026-08-25.
+  [int]$RegularQuality   = 24,
+  [int]$ImportantQuality = 22,
   # internal: used by -Parallel to run a single tier in a child process
   [ValidateSet('','important','regular')][string]$OnlyTier = ''
 )
@@ -79,7 +86,9 @@ function Invoke-Tier {
   $srcRoot = Join-Path $RepoRoot "sources\$($Tier.Name)"
   if (-not (Test-Path -LiteralPath $srcRoot)) { Log "tier '$($Tier.Name)': sources folder missing, skipping" 'DarkYellow'; return 0 }
 
-  $videos = @(Get-ChildItem -LiteralPath $srcRoot -File -Recurse | Where-Object { $VideoExt -contains $_.Extension.ToLower() })
+  # -Force: hidden source files are still sources. Without it they are skipped
+  # in silence, and the tier reports success over an incomplete set.
+  $videos = @(Get-ChildItem -LiteralPath $srcRoot -File -Recurse -Force | Where-Object { $VideoExt -contains $_.Extension.ToLower() })
   if (-not $videos.Count) { Log "tier '$($Tier.Name)': no videos found, skipping" 'DarkGray'; return 0 }
 
   $gb = [math]::Round((($videos | Measure-Object Length -Sum).Sum)/1GB, 2)
@@ -107,9 +116,17 @@ function Invoke-Tier {
 }
 
 # ------------------------------------------------------------------ tiers
+# The regular tier defaults to q24, not q30. Measured, not assumed: on two
+# independent phone-footage corpora (P20, then 878 mixed S24/P20 files on
+# 2026-08-25) q30 failed the visually-lossless gate on 59% of files -- each
+# failure costing a full encode AND a full VMAF verify before being re-encoded
+# at q24 and verified again. Starting where the material actually lands is
+# cheaper than discovering it twice. Footage that is kinder than this deserves
+# a measurement of its own: core\calibrate.ps1 encodes real excerpts across a
+# quality matrix and reports VMAF, then pass -RegularQuality.
 $tiers = @(
-  @{ Name='important'; Codec='x265';       Q=22; Preset='slow' },
-  @{ Name='regular';   Codec='hevc_nvenc'; Q=30 }
+  @{ Name='important'; Codec='x265';       Q=$ImportantQuality; Preset='slow' },
+  @{ Name='regular';   Codec='hevc_nvenc'; Q=$RegularQuality }
 )
 
 # regular tier falls back to CPU if NVENC is unavailable (loudly -- it will be slow)
@@ -118,11 +135,11 @@ $needsNvenc = (-not $OnlyTier -or $OnlyTier -eq 'regular')
 if ($needsNvenc) {
   $srcReg = Join-Path $RepoRoot 'sources\regular'
   $hasRegularWork = (Test-Path -LiteralPath $srcReg) -and
-    @(Get-ChildItem -LiteralPath $srcReg -File -Recurse -ErrorAction SilentlyContinue |
+    @(Get-ChildItem -LiteralPath $srcReg -File -Recurse -Force -ErrorAction SilentlyContinue |
       Where-Object { $VideoExt -contains $_.Extension.ToLower() }).Count -gt 0
   if ($hasRegularWork -and -not (Test-Nvenc)) {
-    Log "NVENC unavailable -- 'regular' tier falling back to x265 slow CRF 22 (CPU). This will be ~5x slower." 'Yellow'
-    $regularTier.Codec = 'x265'; $regularTier.Q = 22; $regularTier.Preset = 'slow'
+    Log ("NVENC unavailable -- 'regular' tier falling back to x265 slow CRF {0} (CPU). This will be ~5x slower." -f $ImportantQuality) 'Yellow'
+    $regularTier.Codec = 'x265'; $regularTier.Q = $ImportantQuality; $regularTier.Preset = 'slow'
   }
 }
 
@@ -138,7 +155,10 @@ elseif ($Parallel) {
   $childLog = Join-Path $outRoot 'regular-tier.log'
   $child = Start-Process -FilePath 'powershell.exe' -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput $childLog -RedirectStandardError (Join-Path $outRoot 'regular-tier.err.log') `
-    -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\run_encode.ps1",'-OnlyTier','regular','-RepoRoot',$RepoRoot
+    -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"$PSScriptRoot\run_encode.ps1",
+                  '-OnlyTier','regular','-RepoRoot',$RepoRoot,
+                  # forwarded, or the child silently falls back to the defaults
+                  '-RegularQuality',$RegularQuality,'-ImportantQuality',$ImportantQuality
   $totalFailures += Invoke-Tier -Tier ($tiers | Where-Object { $_.Name -eq 'important' })
   Log "important tier done; waiting for the regular-tier child (tail $childLog for progress)..."
   $child.WaitForExit()

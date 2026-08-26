@@ -13,12 +13,18 @@
 
 [CmdletBinding()]
 param(
-  [string]$Corpus = "$PSScriptRoot\corpus",
-  [string]$BadDir = "$PSScriptRoot\enc_bad"
+  # NOT defaulted inline: $PSScriptRoot is EMPTY inside param defaults under
+  # `powershell -File`, so "$PSScriptRoot\corpus" became "\corpus" and resolved
+  # against whichever drive the caller happened to be on (H:\corpus). Resolved
+  # in the body instead, as run_encode.ps1 and confirm_deep.ps1 already do.
+  [string]$Corpus = '',
+  [string]$BadDir = ''
 )
 
 $ErrorActionPreference = 'Continue'
 . "$PSScriptRoot\..\core\_common.ps1"
+if (-not $Corpus) { $Corpus = Join-Path $PSScriptRoot 'corpus' }
+if (-not $BadDir) { $BadDir = Join-Path $PSScriptRoot 'enc_bad' }
 
 if (-not (Test-Path -LiteralPath $BadDir)) { New-Item -ItemType Directory -Path $BadDir -Force | Out-Null }
 

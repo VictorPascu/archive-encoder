@@ -23,6 +23,11 @@ param(
   [Parameter(Mandatory)][string]$OutDir,
   [string]$Filter     = '*.mp4',
   [string]$X265Preset = 'slow',
+  # Largest first by default: in the 2026-08-25 run one 2h18m capture held more
+  # frames than the other 877 files of its batch combined, and encoding it last
+  # meant every phase ended in a multi-hour tail behind a meaningless ETA. The
+  # biggest files are also the likeliest to fail, so they surface early.
+  [ValidateSet('Size','Name')][string]$Order = 'Size',
   [switch]$DryRun
 )
 
@@ -35,7 +40,10 @@ if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Path 
 # ------------------------------------------------------------------ survey
 Write-Host ""
 Write-Host "Surveying source..." -ForegroundColor Cyan
-$srcFiles = @(Get-ChildItem -LiteralPath $SourceDir -File -Filter $Filter | Sort-Object Name)
+# -Force: without it Get-ChildItem silently omits hidden and system files. A
+# hidden source would simply never be encoded, and nothing would say so.
+$srcFiles = @(Get-ChildItem -LiteralPath $SourceDir -File -Filter $Filter -Force)
+$srcFiles = @(if ($Order -eq 'Size') { $srcFiles | Sort-Object Length -Descending } else { $srcFiles | Sort-Object Name })
 if ($srcFiles.Count -eq 0) { throw "No files matching '$Filter' in $SourceDir" }
 
 # Screen out anything that is not actually a movie before committing hours to it.
@@ -74,6 +82,15 @@ if ($notVideo.Count) {
   Write-Host "    (add an extension to -Filter, e.g. '*.mp4', to avoid matching these)" -ForegroundColor DarkGray
 }
 if ($infos.Count -eq 0) { throw "Filter '$Filter' matched no actual video files in $SourceDir" }
+
+# Every output is <stem>.mp4, so two sources sharing a stem ('clip.mkv' and
+# 'clip.mp4') would encode over each other. Refuse the batch instead of
+# silently keeping whichever finished last.
+$stemClash = @($infos | Group-Object { [IO.Path]::GetFileNameWithoutExtension($_.Name) } | Where-Object Count -gt 1)
+if ($stemClash.Count) {
+  $detail = ($stemClash | ForEach-Object { "{0} <- {1}" -f ($_.Name + '.mp4'), (($_.Group.Name) -join ', ') }) -join '; '
+  throw "Sources collide on the output name (outputs are always .mp4): $detail"
+}
 
 $totalBytes  = ($infos | Measure-Object Bytes  -Sum).Sum
 $totalFrames = ($infos | Measure-Object Frames -Sum).Sum
@@ -114,20 +131,24 @@ $csv = Join-Path $OutDir ("encode-log-{0}-q{1}.csv" -f $Codec, $Quality)
 
 foreach ($i in $infos) {
   $n++
-  $out     = Join-Path $OutDir $i.Name
+  $out     = Get-EncodedPath -EncDir $OutDir -SourceName $i.Name
   $partOut = Join-Path $OutDir ([IO.Path]::GetFileNameWithoutExtension($i.Name) + '.part.mp4')
 
   Write-Host ("[{0,2}/{1}] {2,-24} {3,9} {4,5}x{5,-5} {6,6} fr  " -f `
     $n, $infos.Count, $i.Name, (Format-Bytes $i.Bytes), $i.Width, $i.Height, $i.Frames) -NoNewline
 
-  # ---- resume: accept an existing output only if its frame count matches
+  # ---- resume: accept an existing output that holds every frame of its source.
+  # Uses the same parity test as the post-encode gate below, so a container that
+  # cannot report an exact frame count (Matroska) does not force a re-encode of
+  # a complete output every time the run is resumed.
   if (Test-Path -LiteralPath $out) {
     $existing = $null
     try { $existing = Get-VideoInfo -Path $out } catch { }
-    if ($existing -and $existing.Frames -eq $i.Frames) {
+    $resume = if ($existing) { Test-FrameParity -SourceInfo $i -OutputInfo $existing } else { @{ Ok = $false; Note = '' } }
+    if ($resume.Ok) {
       $doneFrames    += $i.Frames
       $outBytesTotal += $existing.Bytes
-      Write-Host ("SKIP (already done, {0})" -f (Format-Bytes $existing.Bytes)) -ForegroundColor DarkGray
+      Write-Host ("SKIP (already done, {0}){1}" -f (Format-Bytes $existing.Bytes), $resume.Note) -ForegroundColor DarkGray
       $rows.Add([pscustomobject]@{
         name=$i.Name; status='SKIPPED_EXISTING'
         src_bytes=$i.Bytes; out_bytes=$existing.Bytes
@@ -172,27 +193,17 @@ foreach ($i in $infos) {
 
   $oi = Get-VideoInfo -Path $partOut
 
-  # Frame parity gate before the file is promoted to its final name.
-  #
-  # nb_frames is container metadata, not truth (README gotcha #9): OBS
-  # recordings routinely claim one more frame than the stream decodes -- the
-  # final packet, cut mid-GOP when recording stops, yields no displayable
-  # frame. Metadata comparison is the fast path; on disagreement the source is
-  # actually DECODED and the encode is judged against that real count. An
-  # encode holding every decodable frame is complete, whatever the index says.
-  $parityOk = ($oi.Frames -eq $i.Frames)
-  $parityNote = ''
-  if (-not $parityOk) {
-    $decoded = Get-DecodedFrameCount -Path $i.Path
-    if ($decoded -ge 0 -and $oi.Frames -eq $decoded) {
-      $parityOk = $true
-      $parityNote = " (container claims $($i.Frames), stream decodes to $decoded -- metadata overcount, encode complete)"
-    }
-  }
+  # Frame parity gate before the file is promoted to its final name. Container
+  # frame counts are metadata, not truth (README gotcha #9), so Test-FrameParity
+  # falls back to a real decode when they disagree -- see its comment for the
+  # two ways they legitimately can.
+  $parity     = Test-FrameParity -SourceInfo $i -OutputInfo $oi
+  $parityOk   = $parity.Ok
+  $parityNote = $parity.Note
   if (-not $parityOk) {
     $bad = Join-Path $OutDir ($i.Name + '.FRAMEMISMATCH.bak')
     Move-Item -LiteralPath $partOut -Destination $bad -Force
-    Write-Host ("FRAME MISMATCH {0} vs {1} -- held aside" -f $oi.Frames, $i.Frames) -ForegroundColor Red
+    Write-Host ("FRAME MISMATCH {0} vs {1} -- held aside ({2})" -f $oi.Frames, $i.Frames, $parity.Note) -ForegroundColor Red
     $rows.Add([pscustomobject]@{
       name=$i.Name; status='FRAME_MISMATCH'
       src_bytes=$i.Bytes; out_bytes=$oi.Bytes; ratio=$null
@@ -225,11 +236,21 @@ foreach ($i in $infos) {
     $eta         = "  ETA {0:hh\:mm\:ss}" -f [TimeSpan]::FromSeconds($remain)
   }
 
-  Write-Host ("{0,9}  {1,5}x  {2,5} Mbps  {3,5} fps{4}{5}" -f `
-    (Format-Bytes $oi.Bytes), $ratio, $oi.Mbps, $encFps, $eta, $parityNote) -ForegroundColor Green
+  # An encode that is not smaller than its source is a valid file and a pointless
+  # trade: re-encoding cost quality for nothing. It is reported as its own status
+  # (24 files in the 2026-08-25 run, all .webm, one at ratio 0.87) so a caller can
+  # keep the original instead of swapping in something bigger. Not a failure --
+  # the file is complete and verifiable -- so the batch gate stays green.
+  $notSmaller = ($oi.Bytes -ge $i.Bytes)
+  $status = if ($notSmaller) { 'OK_NOT_SMALLER' } else { 'OK' }
+  $colour = if ($notSmaller) { 'Yellow' } else { 'Green' }
+  $flag   = if ($notSmaller) { '  NOT SMALLER -- keeping the original is the better trade' } else { '' }
+
+  Write-Host ("{0,9}  {1,5}x  {2,5} Mbps  {3,5} fps{4}{5}{6}" -f `
+    (Format-Bytes $oi.Bytes), $ratio, $oi.Mbps, $encFps, $eta, $parityNote, $flag) -ForegroundColor $colour
 
   $rows.Add([pscustomobject]@{
-    name=$i.Name; status='OK'
+    name=$i.Name; status=$status
     src_bytes=$i.Bytes; out_bytes=$oi.Bytes; ratio=$ratio
     src_frames=$i.Frames; out_frames=$oi.Frames
     src_mbps=$i.Mbps; out_mbps=$oi.Mbps
@@ -242,8 +263,9 @@ $swAll.Stop()
 $rows | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding utf8
 
 # ------------------------------------------------------------------ summary
-$ok      = @($rows | Where-Object status -in @('OK','SKIPPED_EXISTING'))
-$failed  = @($rows | Where-Object status -in @('ENCODE_FAILED','FRAME_MISMATCH'))
+$ok         = @($rows | Where-Object status -in @('OK','OK_NOT_SMALLER','SKIPPED_EXISTING'))
+$notSmaller = @($rows | Where-Object status -eq 'OK_NOT_SMALLER')
+$failed     = @($rows | Where-Object status -in @('ENCODE_FAILED','FRAME_MISMATCH'))
 
 Write-Host ""
 Write-Host "==================== PHASE 2 RESULT ====================" -ForegroundColor Cyan
@@ -257,6 +279,16 @@ if ($outBytesTotal -gt 0) {
 }
 Write-Host ("Elapsed      : {0:N1} min" -f $swAll.Elapsed.TotalMinutes)
 Write-Host ("Log          : {0}" -f $csv)
+
+if ($notSmaller.Count) {
+  Write-Host ""
+  Write-Host ("NOT SMALLER  : {0} file(s) encoded no smaller than the source." -f $notSmaller.Count) -ForegroundColor Yellow
+  Write-Host "               They are complete and verifiable, but keeping the ORIGINAL is the" -ForegroundColor DarkYellow
+  Write-Host "               better trade -- re-encoding spent quality for no space:" -ForegroundColor DarkYellow
+  $notSmaller | ForEach-Object {
+    Write-Host ("                 {0}  ({1} -> {2})" -f $_.name, (Format-Bytes $_.src_bytes), (Format-Bytes $_.out_bytes)) -ForegroundColor DarkYellow
+  }
+}
 
 if ($failed.Count) {
   Write-Host ""

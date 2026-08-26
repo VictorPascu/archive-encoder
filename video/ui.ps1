@@ -51,7 +51,16 @@ function Get-TierRows {
                   Where-Object { $script:VideoExt -contains $_.Extension.ToLower() } |
                   Sort-Object FullName)) {
     $rel = $f.FullName.Substring($srcRoot.Length).TrimStart('\')
-    $enc = Join-Path $encRoot $rel
+    # Mirrors Get-EncodedPath in core\_common.ps1: encodes are always .mp4, with
+    # a fallback to the legacy same-extension name so trees encoded before that
+    # change still show as encoded. Duplicated rather than dot-sourced on
+    # purpose -- _common.ps1 resolves ffmpeg at load, which would stop this
+    # window opening at all on a machine where ffmpeg is not on PATH.
+    $encLegacy = Join-Path $encRoot $rel
+    $encMp4    = Join-Path (Split-Path $encLegacy -Parent) ([IO.Path]::GetFileNameWithoutExtension($f.Name) + '.mp4')
+    $enc = if (Test-Path -LiteralPath $encMp4) { $encMp4 }
+           elseif (Test-Path -LiteralPath $encLegacy) { $encLegacy }
+           else { $encMp4 }
     $hasEnc = Test-Path -LiteralPath $enc
     $r = [VideoRow]::new()
     $r.Name = $rel

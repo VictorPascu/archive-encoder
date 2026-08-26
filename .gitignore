@@ -30,3 +30,12 @@ images/encoded_images/*
 
 # negative-control artifacts -- generated, never committed
 enc_bad/
+
+# scratch work roots -- a run stages tens of GB; keep it out of the working tree
+_pilot/
+_pilot_screenshots/
+_screenshots_ga/
+_rawvideo*/
+_phonebackup*/
+_jvideos*/
+_p20videos*/
