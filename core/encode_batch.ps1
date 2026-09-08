@@ -83,13 +83,24 @@ if ($notVideo.Count) {
 }
 if ($infos.Count -eq 0) { throw "Filter '$Filter' matched no actual video files in $SourceDir" }
 
-# Every output is <stem>.mp4, so two sources sharing a stem ('clip.mkv' and
-# 'clip.mp4') would encode over each other. Refuse the batch instead of
-# silently keeping whichever finished last.
+# Every output is <stem>.mp4 (or <stem>.mkv when the source carries bitmap
+# subtitles), so two sources sharing a stem ('clip.mkv' and 'clip.mp4') would
+# encode over each other. Refuse the batch instead of silently keeping
+# whichever finished last.
 $stemClash = @($infos | Group-Object { [IO.Path]::GetFileNameWithoutExtension($_.Name) } | Where-Object Count -gt 1)
 if ($stemClash.Count) {
-  $detail = ($stemClash | ForEach-Object { "{0} <- {1}" -f ($_.Name + '.mp4'), (($_.Group.Name) -join ', ') }) -join '; '
-  throw "Sources collide on the output name (outputs are always .mp4): $detail"
+  $detail = ($stemClash | ForEach-Object { "{0} <- {1}" -f ($_.Name + '.*'), (($_.Group.Name) -join ', ') }) -join '; '
+  throw "Sources collide on the output name (outputs are named after the stem): $detail"
+}
+
+# Multi-track sources are carried whole: every audio track, every subtitle
+# track, streamcopied and verified per track; bitmap subtitles force .mkv.
+$multi = @($infos | Where-Object { $_.AudioCount -gt 1 -or $_.SubtitleCount -gt 0 })
+if ($multi.Count) {
+  Write-Host ("  {0} multi-track source(s): all audio + subtitle streams will be streamcopied" -f $multi.Count) -ForegroundColor Cyan
+  foreach ($m in $multi) {
+    Write-Host ("    {0,-40} {1} audio, {2} subtitle -> {3}" -f $m.Name, $m.AudioCount, $m.SubtitleCount, (Get-OutputExtension -Info $m)) -ForegroundColor DarkCyan
+  }
 }
 
 $totalBytes  = ($infos | Measure-Object Bytes  -Sum).Sum
@@ -110,8 +121,8 @@ Write-Host ""
 if ($DryRun) {
   Write-Host "DRY RUN -- showing the command for the first file, then exiting." -ForegroundColor Yellow
   $i = $infos[0]
-  $o = Join-Path $OutDir $i.Name
-  $maps = @('-map','0:v:0'); if ($i.AudioCodec) { $maps += @('-map','0:a:0') }
+  $o = Join-Path $OutDir ([IO.Path]::GetFileNameWithoutExtension($i.Name) + (Get-OutputExtension -Info $i))
+  $maps = Get-StreamMaps -Info $i
   $a = @('-hide_banner','-nostdin','-i',$i.Path) + $maps +
        (Get-EncoderArgs -Codec $Codec -Quality $Quality -X265Preset $X265Preset) +
        (Get-CommonTailArgs) + @($o)
@@ -131,8 +142,9 @@ $csv = Join-Path $OutDir ("encode-log-{0}-q{1}.csv" -f $Codec, $Quality)
 
 foreach ($i in $infos) {
   $n++
-  $out     = Get-EncodedPath -EncDir $OutDir -SourceName $i.Name
-  $partOut = Join-Path $OutDir ([IO.Path]::GetFileNameWithoutExtension($i.Name) + '.part.mp4')
+  $ext     = Get-OutputExtension -Info $i
+  $out     = Get-EncodedPath -EncDir $OutDir -SourceName $i.Name -Extension $ext
+  $partOut = Join-Path $OutDir ([IO.Path]::GetFileNameWithoutExtension($i.Name) + '.part' + $ext)
 
   Write-Host ("[{0,2}/{1}] {2,-24} {3,9} {4,5}x{5,-5} {6,6} fr  " -f `
     $n, $infos.Count, $i.Name, (Format-Bytes $i.Bytes), $i.Width, $i.Height, $i.Frames) -NoNewline
@@ -167,9 +179,9 @@ foreach ($i in $infos) {
 
   if (Test-Path -LiteralPath $partOut) { Remove-Item -LiteralPath $partOut -Force }  # our own temp only
 
-  # audio is mapped only when the source HAS an audio stream -- a silent video
-  # (screen capture, timelapse, drone) must not fail on a hardcoded 0:a:0
-  $maps = @('-map','0:v:0'); if ($i.AudioCodec) { $maps += @('-map','0:a:0') }
+  # every audio and subtitle stream of the source is mapped (a silent video maps
+  # none -- nothing is hardcoded); see Get-StreamMaps for why this is not 0:a:0
+  $maps = Get-StreamMaps -Info $i
   $encArgs = @('-hide_banner','-nostdin','-v','error','-i',$i.Path) + $maps +
              (Get-EncoderArgs -Codec $Codec -Quality $Quality -X265Preset $X265Preset) +
              (Get-CommonTailArgs) + @($partOut)

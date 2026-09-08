@@ -96,3 +96,16 @@ encoded into the pipeline; this ledger exists so they never get re-discovered.
     `encoded_outputs/confirm-ledger.csv` as it goes, so the unit of lost work is
     one file. Judge any long pass here by the same question: *if the machine
     dies right now, what does the next run have to redo?*
+
+18. **Only the first audio track was ever mapped** - `encode_batch` hardcoded
+   `-map 0:v:0 -map 0:a:0`, and `verify_encoded` hashed only `0:a:0`, so a
+   multi-track source (a DVD rip with music+cues / cues-only / commentary, or
+   anything with subtitles) came out with one audio track and *passed
+   verification*. Found 2026-09-08 on Focus T25 (3 x AAC + DVD subtitles per
+   file). Now `Get-VideoInfo` enumerates every audio/subtitle stream,
+   `Get-StreamMaps` maps and streamcopies all of them (data streams dropped
+   with `-dn`), and the verifier fails on `audio_track_count` /
+   `subtitle_track_count` and hashes each track (`audio_not_identical(a:N)`).
+   Bitmap subtitles (dvd_subtitle, PGS, DVB) cannot be muxed into MP4, so such
+   sources are written as `.mkv` (`Get-OutputExtension`); `Get-EncodedPath`
+   resolves either container. Negative control #6 pins the regression.

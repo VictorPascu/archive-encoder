@@ -147,6 +147,46 @@ if (Test-Path -LiteralPath $reAudio) {
   Check 'negative control built' $false
 }
 
+# ---------------------------------------------------------------- 5b. multi-track sources
+# A source with several audio tracks must come out with ALL of them, each
+# bit-identical, and the verifier must count them. (Before 2026-09-08 only
+# 0:a:0 was mapped and only 0:a:0 was hashed -- the other tracks vanished
+# without a word.)
+Write-Host ""
+Write-Host "=== Multi-track: every audio track carried and verified ===" -ForegroundColor Cyan
+$mt = Join-Path $WorkDir 'synth_multitrack.mp4'
+if (Test-Path -LiteralPath $mt) { Remove-Item -LiteralPath $mt -Force }
+$null = Invoke-FFmpegCapture -Arguments @(
+  '-hide_banner','-nostdin','-v','error',
+  '-f','lavfi','-i','testsrc2=size=640x360:rate=30:duration=2',
+  '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=2',
+  '-f','lavfi','-i','sine=frequency=880:sample_rate=48000:duration=2',
+  '-map','0:v:0','-map','1:a:0','-map','2:a:0',
+  '-c:v','libx264','-preset','ultrafast','-crf','18','-pix_fmt','yuv420p',
+  '-c:a','aac','-b:a','128k','-ac','2', $mt)
+Check 'multi-track source created' (Test-Path -LiteralPath $mt)
+if (Test-Path -LiteralPath $mt) {
+  $mi = Get-VideoInfo -Path $mt
+  Check 'AudioCount = 2'          ($mi.AudioCount -eq 2) "$($mi.AudioCount)"
+  Check 'output extension .mp4'   ((Get-OutputExtension -Info $mi) -eq '.mp4')
+  $maps = Get-StreamMaps -Info $mi
+  Check 'maps include 0:a:1'      ($maps -contains '0:a:1') ($maps -join ' ')
+  $mtOut = Join-Path $WorkDir 'synth_multitrack_enc.mp4'
+  if (Test-Path -LiteralPath $mtOut) { Remove-Item -LiteralPath $mtOut -Force }
+  $null = Invoke-FFmpegCapture -Arguments (@('-hide_banner','-nostdin','-v','error','-i',$mt) + $maps +
+            (Get-EncoderArgs -Codec 'x265' -Quality 24 -X265Preset 'ultrafast') + (Get-CommonTailArgs) + @($mtOut))
+  Check 'multi-track encode muxed' (Test-Path -LiteralPath $mtOut)
+  if (Test-Path -LiteralPath $mtOut) {
+    $mo = Get-VideoInfo -Path $mtOut
+    Check 'both tracks present in output' ($mo.AudioCount -eq 2) "$($mo.AudioCount)"
+    $ok0 = (Get-AudioStreamMd5 -Path $mt -Index 0) -eq (Get-AudioStreamMd5 -Path $mtOut -Index 0)
+    $ok1 = (Get-AudioStreamMd5 -Path $mt -Index 1) -eq (Get-AudioStreamMd5 -Path $mtOut -Index 1)
+    Check 'track 0 bit-identical'  $ok0
+    Check 'track 1 bit-identical'  $ok1
+    Check 'tracks are distinct'    ((Get-AudioStreamMd5 -Path $mt -Index 0) -ne (Get-AudioStreamMd5 -Path $mt -Index 1))
+  }
+}
+
 # ---------------------------------------------------------------- 6. guard rail
 Write-Host ""
 Write-Host "=== Assert-NotSourceDrive guard ===" -ForegroundColor Cyan

@@ -90,7 +90,9 @@ Validated profile (all 754 corpus files - Samsung S24 Ultra):
 Beyond that profile, proven end to end: **OBS screen recordings** (h264,
 including their nb_frames off-by-one - docs/GOTCHAS.md #9), **videos with
 no audio track** (encoded, verified, flagged `no_audio_in_source`), and any
-**8-bit SDR** source with at most one audio stream - every file is probed
+**8-bit SDR** source with any number of audio and subtitle tracks (every
+track is streamcopied and verified per track; bitmap DVD/PGS subtitles make
+the output `.mkv`, since MP4 cannot hold them) - every file is probed
 individually, nothing assumes a homogeneous folder. For anything else, run
 `..\core\survey.ps1` first and check bit depth, color transfer, audio codec,
 and stream counts.

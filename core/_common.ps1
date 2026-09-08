@@ -63,6 +63,38 @@ function Get-VideoInfo {
   $a = $j.streams | Where-Object codec_type -eq 'audio' | Select-Object -First 1
   if (-not $v) { throw "No video stream in: $Path" }
 
+  # EVERY audio and subtitle stream, with its per-type index (the N in 0:a:N /
+  # 0:s:N). A DVD rip carries music+cues / cues-only / commentary as three audio
+  # tracks plus bitmap subtitles; mapping only 0:a:0 silently discarded the
+  # rest (2026-09-08, Focus T25). AudioCodec/AudioCh below stay "first track"
+  # for callers that never cared about more than one.
+  $audioAll = @(); $ai = 0
+  foreach ($s in @($j.streams | Where-Object codec_type -eq 'audio')) {
+    $tags = if ($s.PSObject.Properties.Name -contains 'tags') { $s.tags } else { $null }
+    $audioAll += [pscustomobject]@{
+      Index    = $ai
+      Codec    = $s.codec_name
+      Channels = $(if ($s.PSObject.Properties.Name -contains 'channels') { [int]$s.channels } else { 0 })
+      Language = $(if ($tags -and $tags.PSObject.Properties.Name -contains 'language') { $tags.language } else { '' })
+      Title    = $(if ($tags -and $tags.PSObject.Properties.Name -contains 'title')    { $tags.title }    else { '' })
+    }
+    $ai++
+  }
+  # bitmap subtitle codecs cannot be muxed into MP4 -- they force a .mkv output
+  $bitmapSubCodecs = @('dvd_subtitle','hdmv_pgs_subtitle','dvb_subtitle','xsub')
+  $subsAll = @(); $si = 0
+  foreach ($s in @($j.streams | Where-Object codec_type -eq 'subtitle')) {
+    $tags = if ($s.PSObject.Properties.Name -contains 'tags') { $s.tags } else { $null }
+    $subsAll += [pscustomobject]@{
+      Index    = $si
+      Codec    = $s.codec_name
+      Bitmap   = ($bitmapSubCodecs -contains $s.codec_name)
+      Language = $(if ($tags -and $tags.PSObject.Properties.Name -contains 'language') { $tags.language } else { '' })
+    }
+    $si++
+  }
+  $dataCount = @($j.streams | Where-Object codec_type -eq 'data').Count
+
   # rotation lives in stream side data as a negative-degree display matrix
   $rot = 0
   if ($v.PSObject.Properties.Name -contains 'side_data_list') {
@@ -131,6 +163,12 @@ function Get-VideoInfo {
     Mbps         = $(if ($dur -gt 0) { [math]::Round([int64]$j.format.size * 8 / $dur / 1e6, 1) } else { 0 })
     AudioCodec   = $(if ($a) { $a.codec_name } else { '' })
     AudioCh      = $(if ($a) { [int]$a.channels } else { 0 })
+    AudioCount   = $audioAll.Count
+    AudioStreams = $audioAll
+    SubtitleCount   = $subsAll.Count
+    SubtitleStreams = $subsAll
+    HasBitmapSubs   = [bool](@($subsAll | Where-Object Bitmap).Count)
+    DataStreams     = $dataCount
     CreationTime = $(if ($j.format.PSObject.Properties.Name -contains 'tags' -and
                          $j.format.tags.PSObject.Properties.Name -contains 'creation_time')
                      { $j.format.tags.creation_time } else { '' })
@@ -139,6 +177,34 @@ function Get-VideoInfo {
                      { $j.format.tags.location } else { '' })
     Is4K         = ([int]$v.width -ge 3000)
   }
+}
+
+# ------------------------------------------------------ multi-track sources
+function Get-OutputExtension {
+  <# The container an encode of this source must use. MP4 cannot carry bitmap
+     subtitles (dvd_subtitle / PGS / DVB) -- ffmpeg refuses to mux them -- so a
+     source that has any is written as Matroska, which carries everything. All
+     other sources keep the canonical .mp4 (see Get-EncodedPath). #>
+  param([Parameter(Mandatory)]$Info)   # from Get-VideoInfo
+  if ($Info.PSObject.Properties.Name -contains 'HasBitmapSubs' -and $Info.HasBitmapSubs) { return '.mkv' }
+  return '.mp4'
+}
+
+function Get-StreamMaps {
+  <# The -map (and subtitle codec) arguments for a source: the first video
+     stream, EVERY audio stream and EVERY subtitle stream, streamcopied; data
+     streams (DVD navigation packets, timecode tracks) are dropped with -dn.
+     Before 2026-09-08 this was a hardcoded 0:v:0 + 0:a:0, which quietly threw
+     away every audio track but the first on multi-track sources. #>
+  param([Parameter(Mandatory)]$Info)   # from Get-VideoInfo
+  $maps = @('-map','0:v:0')
+  $nA = if ($Info.PSObject.Properties.Name -contains 'AudioCount') { [int]$Info.AudioCount } elseif ($Info.AudioCodec) { 1 } else { 0 }
+  for ($k = 0; $k -lt $nA; $k++) { $maps += @('-map',"0:a:$k") }
+  $nS = if ($Info.PSObject.Properties.Name -contains 'SubtitleCount') { [int]$Info.SubtitleCount } else { 0 }
+  for ($k = 0; $k -lt $nS; $k++) { $maps += @('-map',"0:s:$k") }
+  if ($nS -gt 0) { $maps += @('-c:s','copy') }
+  $maps += @('-dn')
+  return $maps
 }
 
 # ------------------------------------------------------------- encoder recipes
@@ -399,10 +465,21 @@ function Get-EncodedPath {
      path is returned -- existing archives keep verifying without a re-encode. #>
   param(
     [Parameter(Mandatory)][string]$EncDir,
-    [Parameter(Mandatory)][string]$SourceName   # leaf name, e.g. 'clip.mkv'
+    [Parameter(Mandatory)][string]$SourceName,  # leaf name, e.g. 'clip.mkv'
+    # The container this source's encode is written in -- '.mp4' unless the
+    # source carries bitmap subtitles (see Get-OutputExtension). Readers that
+    # only have a name pass nothing and get whichever output exists.
+    [string]$Extension = '.mp4'
   )
-  $canonical = Join-Path $EncDir ([IO.Path]::GetFileNameWithoutExtension($SourceName) + '.mp4')
+  $stem = [IO.Path]::GetFileNameWithoutExtension($SourceName)
+  $canonical = Join-Path $EncDir ($stem + $Extension)
   if (Test-Path -LiteralPath $canonical) { return $canonical }
+  # an existing output in the other container (multi-track sources encode to .mkv)
+  foreach ($ext in @('.mp4','.mkv')) {
+    if ($ext -eq $Extension) { continue }
+    $alt = Join-Path $EncDir ($stem + $ext)
+    if (Test-Path -LiteralPath $alt) { return $alt }
+  }
   $legacy = Join-Path $EncDir $SourceName
   if ($legacy -ne $canonical -and (Test-Path -LiteralPath $legacy)) { return $legacy }
   return $canonical
@@ -476,15 +553,31 @@ function Get-P3MapFilter {
 function Get-AudioStreamMd5 {
   <# MD5 of the COPIED audio packets. Identical source/output hashes prove the
      audio was never re-encoded -- a guarantee the video side cannot have. #>
-  param([Parameter(Mandatory)][string]$Path)
+  param([Parameter(Mandatory)][string]$Path, [int]$Index = 0)   # Index = the N in 0:a:N
   $r = Invoke-FFmpegCapture -Arguments @(
           '-hide_banner','-nostdin','-v','error','-i',$Path,
-          '-map','0:a:0','-c','copy','-copyinkf','-f','md5','-')
+          '-map',"0:a:$Index",'-c','copy','-copyinkf','-f','md5','-')
   if ($r.Text -match 'MD5=([0-9a-fA-F]+)') {
     $md5 = $Matches[1].ToLower()
     # d41d8cd9... is the md5 of ZERO BYTES: the muxer ran but no packet reached
     # it. Treating it as a real hash would let two empty streams compare equal
     # and false-PASS a file whose audio was silently dropped. No audio = null.
+    if ($md5 -eq 'd41d8cd98f00b204e9800998ecf8427e') { return $null }
+    return $md5
+  }
+  return $null
+}
+
+function Get-SubtitleStreamMd5 {
+  <# MD5 of the COPIED packets of subtitle stream 0:s:Index. Same contract as
+     Get-AudioStreamMd5: equal hashes prove the track was carried untouched;
+     the zero-byte MD5 (no packet reached the muxer) is reported as null. #>
+  param([Parameter(Mandatory)][string]$Path, [int]$Index = 0)
+  $r = Invoke-FFmpegCapture -Arguments @(
+          '-hide_banner','-nostdin','-v','error','-i',$Path,
+          '-map',"0:s:$Index",'-c','copy','-f','md5','-')
+  if ($r.Text -match 'MD5=([0-9a-fA-F]+)') {
+    $md5 = $Matches[1].ToLower()
     if ($md5 -eq 'd41d8cd98f00b204e9800998ecf8427e') { return $null }
     return $md5
   }

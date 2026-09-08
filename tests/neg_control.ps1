@@ -109,7 +109,31 @@ if (-not (Test-Path -LiteralPath $o4)) {
 }
 
 Write-Host ""
-Write-Host "Expected: ALL FOUR must FAIL, each for its own stated reason." -ForegroundColor Yellow
+# --- 6. dropped audio track: a two-track source whose "encode" kept only 0:a:0.
+#        Before 2026-09-08 this PASSED -- only the first track was mapped and only
+#        the first track was hashed. The verifier must now fail it on the count.
+$src6 = Join-Path $Corpus '20991112_000006.mp4'
+if (-not (Test-Path -LiteralPath $src6)) {
+  $null = Invoke-FFmpegCapture -Arguments @(
+    '-hide_banner','-nostdin','-v','error',
+    '-f','lavfi','-i','testsrc2=size=640x360:rate=30:duration=2',
+    '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=2',
+    '-f','lavfi','-i','sine=frequency=880:sample_rate=48000:duration=2',
+    '-map','0:v:0','-map','1:a:0','-map','2:a:0',
+    '-c:v','libx264','-preset','ultrafast','-crf','18','-pix_fmt','yuv420p',
+    '-c:a','aac','-b:a','128k','-ac','2', $src6)
+}
+$o6 = Join-Path $BadDir '20991112_000006.mp4'
+if (Test-Path -LiteralPath $src6) {
+  $null = Invoke-FFmpegCapture -Arguments @(
+    '-hide_banner','-nostdin','-v','error','-i',$src6,'-map','0:v:0','-map','0:a:0',
+    '-c:v','libx265','-preset','ultrafast','-crf','24','-pix_fmt','yuv420p','-tag:v','hvc1',
+    '-c:a','copy','-fps_mode','passthrough','-video_track_timescale','90000',
+    '-map_metadata','0','-movflags','+use_metadata_tags+faststart', $o6)
+  Write-Host "  built 000006 (second audio track silently dropped)"
+}
+
+Write-Host "Expected: ALL SIX must FAIL, each for its own stated reason." -ForegroundColor Yellow
 Write-Host ""
 & "$PSScriptRoot\..\core\verify_encoded.ps1" -SourceDir $Corpus -EncDir $BadDir -Filter '20991112_*.mp4' `
     -ManifestOut (Join-Path $BadDir 'manifest-bad.csv')
@@ -123,6 +147,7 @@ $expect = @{
   '20991112_000003.mp4' = 'orientation'
   '20991112_000004.mp4' = 'frames'
   '20991112_000005.mp4' = 'chroma_ssim'
+  '20991112_000006.mp4' = 'audio_track_count'
 }
 $good = 0
 foreach ($k in ($expect.Keys | Sort-Object)) {

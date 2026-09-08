@@ -150,16 +150,48 @@ foreach ($sf in $srcFiles) {
   # ---- 4. audio bit-exactness -- the one true zero-loss guarantee here.
   # A source with NO audio stream (screen capture, timelapse) passes when the
   # output has none either; an output that GREW an audio track would fail.
-  if ($si.AudioCodec) {
-    $md5Src = Get-AudioStreamMd5 -Path $sf.FullName
-    $md5Out = Get-AudioStreamMd5 -Path $encPath
-    $audioOk = ($md5Src -and $md5Out -and $md5Src -eq $md5Out)
-    if (-not $audioOk) { $fails.Add('audio_not_identical') }
+  # EVERY track is hashed, not just 0:a:0: a multi-track source whose encode
+  # kept only its first track used to pass here (2026-09-08).
+  $subsOk = $null
+  if ($si.AudioCount -gt 0) {
+    $audioOk = $true; $md5Src = ''
+    if ($oi.AudioCount -ne $si.AudioCount) {
+      $audioOk = $false; $fails.Add("audio_track_count($($si.AudioCount) src/$($oi.AudioCount) out)")
+    }
+    $nCheck = [math]::Min($si.AudioCount, $oi.AudioCount)
+    for ($k = 0; $k -lt $nCheck; $k++) {
+      $a1 = Get-AudioStreamMd5 -Path $sf.FullName -Index $k
+      $a2 = Get-AudioStreamMd5 -Path $encPath     -Index $k
+      if ($k -eq 0) { $md5Src = $a1 }
+      if (-not ($a1 -and $a2 -and $a1 -eq $a2)) {
+        $audioOk = $false
+        $fails.Add($(if ($si.AudioCount -gt 1) { "audio_not_identical(a:$k)" } else { 'audio_not_identical' }))
+      }
+    }
   } else {
     $md5Src = ''
-    $audioOk = (-not $oi.AudioCodec)
+    $audioOk = ($oi.AudioCount -eq 0)
     if (-not $audioOk) { $fails.Add('audio_unexpectedly_present') }
     else { $warns.Add('no_audio_in_source') }
+  }
+  # subtitles: same contract -- count must match, and each carried track must
+  # hash identical to its source (streamcopy). A track that could not be hashed
+  # on either side (some subtitle formats yield no md5) is a warning, not a pass.
+  if ($si.SubtitleCount -gt 0 -or $oi.SubtitleCount -gt 0) {
+    $subsOk = $true
+    if ($oi.SubtitleCount -ne $si.SubtitleCount) {
+      $subsOk = $false; $fails.Add("subtitle_track_count($($si.SubtitleCount) src/$($oi.SubtitleCount) out)")
+    }
+    $nCheck = [math]::Min($si.SubtitleCount, $oi.SubtitleCount)
+    for ($k = 0; $k -lt $nCheck; $k++) {
+      $s1 = Get-SubtitleStreamMd5 -Path $sf.FullName -Index $k
+      $s2 = Get-SubtitleStreamMd5 -Path $encPath     -Index $k
+      if ($s1 -and $s2) {
+        if ($s1 -ne $s2) { $subsOk = $false; $fails.Add("subtitle_not_identical(s:$k)") }
+      } else {
+        $warns.Add("subtitle_unhashable(s:$k)")
+      }
+    }
   }
 
   # ---- 7. orientation (checked before VMAF: cheap, and it gates interpretation)
@@ -234,6 +266,7 @@ foreach ($sf in $srcFiles) {
     src_mbps=$si.Mbps; out_mbps=$oi.Mbps
     decode_ok=$decodeOk; frames_ok=$framesOk; duration_ok=$durOk
     audio_identical=$audioOk; audio_md5=$md5Src
+    audio_tracks=$si.AudioCount; subtitle_tracks=$si.SubtitleCount; subtitles_identical=$subsOk
     vmaf_mean=$(if($v){$v.Mean}); vmaf_p1low=$(if($v){$v.P1Low})
     vmaf_min=$(if($v){$v.Min}); vmaf_frames=$(if($v){$v.FrameCount}); vmaf_ok=$vmafOk
     chroma_ssim_u=$(if($cs){$cs.U}); chroma_ssim_v=$(if($cs){$cs.V}); chroma_ok=$chromaOk
