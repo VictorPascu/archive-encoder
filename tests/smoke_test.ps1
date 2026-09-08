@@ -172,6 +172,12 @@ if (Test-Path -LiteralPath $mt) {
   $mi = Get-VideoInfo -Path $mt
   Check 'AudioCount = 2'          ($mi.AudioCount -eq 2) "$($mi.AudioCount)"
   Check 'output extension .mp4'   ((Get-OutputExtension -Info $mi) -eq '.mp4')
+  # any subtitle stream -- bitmap OR text -- must route the output to Matroska:
+  # MP4 cannot hold bitmap subs at all and holds text subs only re-encoded
+  $fakeText   = [pscustomobject]@{ SubtitleCount = 1; HasBitmapSubs = $false }
+  $fakeBitmap = [pscustomobject]@{ SubtitleCount = 1; HasBitmapSubs = $true }
+  Check 'text subtitles -> .mkv'   ((Get-OutputExtension -Info $fakeText)   -eq '.mkv')
+  Check 'bitmap subtitles -> .mkv' ((Get-OutputExtension -Info $fakeBitmap) -eq '.mkv')
   $maps = Get-StreamMaps -Info $mi
   Check 'maps include 0:a:1'      ($maps -contains '0:a:1') ($maps -join ' ')
   $mtOut = Join-Path $WorkDir 'synth_multitrack_enc.mp4'

@@ -182,11 +182,13 @@ function Get-VideoInfo {
 # ------------------------------------------------------ multi-track sources
 function Get-OutputExtension {
   <# The container an encode of this source must use. MP4 cannot carry bitmap
-     subtitles (dvd_subtitle / PGS / DVB) -- ffmpeg refuses to mux them -- so a
-     source that has any is written as Matroska, which carries everything. All
-     other sources keep the canonical .mp4 (see Get-EncodedPath). #>
+     subtitles (dvd_subtitle / PGS / DVB) at all, and text subtitles (subrip,
+     ass) only after a re-encode to mov_text -- which is not a streamcopy and
+     would not verify by MD5. So ANY subtitle stream sends the output to
+     Matroska, which carries every subtitle codec verbatim. Sources without
+     subtitles keep the canonical .mp4 (see Get-EncodedPath). #>
   param([Parameter(Mandatory)]$Info)   # from Get-VideoInfo
-  if ($Info.PSObject.Properties.Name -contains 'HasBitmapSubs' -and $Info.HasBitmapSubs) { return '.mkv' }
+  if ($Info.PSObject.Properties.Name -contains 'SubtitleCount' -and [int]$Info.SubtitleCount -gt 0) { return '.mkv' }
   return '.mp4'
 }
 
