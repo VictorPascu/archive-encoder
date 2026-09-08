@@ -166,7 +166,22 @@ if (Test-Path -LiteralPath $src8) {
   Write-Host "  built 000008 (cover art silently dropped)"
 }
 
-Write-Host "Expected: ALL EIGHT must FAIL, each for its own stated reason." -ForegroundColor Yellow
+# --- 9. chapters dropped: a chaptered source whose "encode" used -map_chapters -1.
+$meta9 = Join-Path $BadDir 'chapters_for_000009.ffmeta'; $src9 = Join-Path $Corpus '20991112_000009.mp4'
+if (-not (Test-Path -LiteralPath $meta9)) { [IO.File]::WriteAllText($meta9, ";FFMETADATA1`n[CHAPTER]`nTIMEBASE=1/1000`nSTART=0`nEND=1000`ntitle=One`n[CHAPTER]`nTIMEBASE=1/1000`nSTART=1000`nEND=2000`ntitle=Two`n") }
+if (-not (Test-Path -LiteralPath $src9) -and (Test-Path -LiteralPath $src6)) {
+  $null = Invoke-FFmpegCapture -Arguments @('-hide_banner','-nostdin','-v','error','-i',$src6,'-i',$meta9,'-map','0','-map_metadata','1','-map_chapters','1','-c','copy',$src9)
+}
+$o9 = Join-Path $BadDir '20991112_000009.mp4'
+if (Test-Path -LiteralPath $src9) {
+  $null = Invoke-FFmpegCapture -Arguments @(
+    '-hide_banner','-nostdin','-v','error','-i',$src9,'-map','0:v:0','-map','0:a:0','-map','0:a:1','-map_chapters','-1',
+    '-c:v','libx265','-preset','ultrafast','-crf','24','-pix_fmt','yuv420p','-tag:v:0','hvc1',
+    '-c:a','copy','-fps_mode','passthrough','-video_track_timescale','90000','-map_metadata','0','-movflags','+faststart', $o9)
+  Write-Host "  built 000009 (chapters silently dropped)"
+}
+
+Write-Host "Expected: ALL NINE must FAIL, each for its own stated reason." -ForegroundColor Yellow
 Write-Host ""
 & "$PSScriptRoot\..\core\verify_encoded.ps1" -SourceDir $Corpus -EncDir $BadDir -Filter '20991112_*' `
     -ManifestOut (Join-Path $BadDir 'manifest-bad.csv')
@@ -183,6 +198,7 @@ $expect = @{
   '20991112_000006.mp4' = 'audio_track_count'
   '20991112_000007.mkv' = 'attachment_count'
   '20991112_000008.mp4' = 'cover_art_count'
+  '20991112_000009.mp4' = 'chapter_count'
 }
 $good = 0
 foreach ($k in ($expect.Keys | Sort-Object)) {

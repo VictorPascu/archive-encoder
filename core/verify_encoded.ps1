@@ -240,7 +240,31 @@ foreach ($sf in $srcFiles) {
       elseif ($hb[$name] -ne $ha[$name]) { $attOk = $false; $fails.Add("attachment_not_identical($name)") }
     }
   }
-  if ($si.DataStreams -gt 0) { $warns.Add("data_streams_dropped($($si.DataStreams))") }
+  # ---- 4d. chapters -- the one thing an MP4 'text' data stream really holds.
+  # Count, start, end (2 ms tolerance across timebases) and title must match.
+  $chapOk = $null
+  if ($si.ChapterCount -gt 0 -or $oi.ChapterCount -gt 0) {
+    $chapOk = ($oi.ChapterCount -eq $si.ChapterCount)
+    if (-not $chapOk) { $fails.Add("chapter_count($($si.ChapterCount) src/$($oi.ChapterCount) out)") }
+    else {
+      for ($k = 0; $k -lt $si.ChapterCount; $k++) {
+        $c1 = $si.Chapters[$k]; $c2 = $oi.Chapters[$k]
+        if ([math]::Abs($c1.Start - $c2.Start) -gt 0.002 -or [math]::Abs($c1.End - $c2.End) -gt 0.002 -or $c1.Title -ne $c2.Title) {
+          $chapOk = $false; $fails.Add("chapter_mismatch($($k+1): '$($c1.Title)' $($c1.Start)-$($c1.End) vs '$($c2.Title)' $($c2.Start)-$($c2.End))"); break
+        }
+      }
+    }
+  }
+  # data streams are dropped by -dn; say what each one was, never just a count
+  if ($si.DataStreams -gt 0) {
+    $chapTracks = @($si.DataTags | Where-Object { $_ -eq 'text' }).Count
+    $other = $si.DataStreams - $chapTracks
+    if ($chapTracks -gt 0) { $warns.Add("chapter_track_folded($chapTracks track -> $($si.ChapterCount) chapters verified)") }
+    if ($other -gt 0) {
+      $otherTags = (@($si.DataTags | Where-Object { $_ -ne 'text' })) -join '/'
+      $warns.Add("data_streams_dropped(${other}: $otherTags)")   # ${} -- a bare "$other:" parses as a drive-qualified variable
+    }
+  }
 
   # ---- 7. orientation (checked before VMAF: cheap, and it gates interpretation)
   $orientOk = ($oi.DisplayW -eq $si.DisplayW -and $oi.DisplayH -eq $si.DisplayH)
@@ -316,6 +340,7 @@ foreach ($sf in $srcFiles) {
     audio_identical=$audioOk; audio_md5=$md5Src
     audio_tracks=$si.AudioCount; subtitle_tracks=$si.SubtitleCount; subtitles_identical=$subsOk
     cover_art=$si.AttachedPics.Count; cover_art_identical=$picsOk; attachments=$si.AttachmentCount; attachments_identical=$attOk; data_streams_dropped=$si.DataStreams
+    chapters=$si.ChapterCount; chapters_identical=$chapOk
     vmaf_mean=$(if($v){$v.Mean}); vmaf_p1low=$(if($v){$v.P1Low})
     vmaf_min=$(if($v){$v.Min}); vmaf_frames=$(if($v){$v.FrameCount}); vmaf_ok=$vmafOk
     chroma_ssim_u=$(if($cs){$cs.U}); chroma_ssim_v=$(if($cs){$cs.V}); chroma_ok=$chromaOk

@@ -139,3 +139,15 @@ encoded into the pipeline; this ledger exists so they never get re-discovered.
     `attachment_not_identical`), a second REAL video stream refused in the
     survey. Negative controls #7 and #8 pin the two silent-drop cases.
     All measured on ffmpeg 8.0.1, 2026-09-08.
+
+21. **A "data stream" can be the chapters** - an MP4/MOV chapter track shows
+    in ffprobe as `Data: bin_data (text)`, and `-dn` drops it. That looked
+    like a harmless DVD-navigation discard on Focus T25 (15 packets per
+    file) until the packets were read: they are the chapter titles. ffmpeg
+    folds such a track into container chapters and `-map_chapters` (default
+    0) writes them into the output, so nothing was lost - but nothing was
+    checking either. `Get-VideoInfo` now probes `-show_chapters`; the
+    verifier fails `chapter_count` / `chapter_mismatch` (start, end, title,
+    2 ms tolerance across timebases; MP4 may start chapter 1 before 0 and
+    Matroska clamps it) and reports every remaining data stream by its tag
+    (`dvd_nav_packet`, `tmcd`) instead of a bare count. Negative control #9.

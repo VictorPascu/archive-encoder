@@ -262,6 +262,25 @@ if (Test-Path -LiteralPath $atSrc) {
     Check 'attachment carried byte-identical' ($ha.Count -eq 1 -and $hb.Count -eq 1 -and $ha['synth_font.ttf'] -eq $hb['synth_font.ttf'])
   }
 }
+# chapters: an MP4 chapter track is folded into container chapters by ffmpeg
+# and must come out of the encode with the same count, times and titles
+$chMeta = Join-Path $WorkDir 'synth_chapters.ffmeta'; $chSrc = Join-Path $WorkDir 'synth_chapters.mp4'
+foreach ($p in @($chMeta, $chSrc)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+[IO.File]::WriteAllText($chMeta, ";FFMETADATA1`n[CHAPTER]`nTIMEBASE=1/1000`nSTART=0`nEND=400`ntitle=Warm up`n[CHAPTER]`nTIMEBASE=1/1000`nSTART=400`nEND=1000`ntitle=Work`n")
+$null = Invoke-FFmpegCapture -Arguments @('-hide_banner','-nostdin','-v','error','-i',$cvBase,'-i',$chMeta,'-map','0','-map_metadata','1','-map_chapters','1','-c','copy',$chSrc)
+Check 'chaptered source created' (Test-Path -LiteralPath $chSrc)
+if (Test-Path -LiteralPath $chSrc) {
+  $chi = Get-VideoInfo -Path $chSrc
+  Check 'chapters detected'  ($chi.ChapterCount -eq 2 -and $chi.Chapters[1].Title -eq 'Work') "$($chi.ChapterCount) chapters, titles $($chi.Chapters.Title -join '/')"
+  $chOut = Join-Path $WorkDir 'synth_chapters_enc.mp4'
+  if (Test-Path -LiteralPath $chOut) { Remove-Item -LiteralPath $chOut -Force }
+  $null = Invoke-FFmpegCapture -Arguments (@('-hide_banner','-nostdin','-v','error','-i',$chSrc) + (Get-StreamMaps -Info $chi) +
+            (Get-EncoderArgs -Codec 'x265' -Quality 24 -X265Preset 'ultrafast') + (Get-CommonTailArgs) + (Get-StreamCopyArgs -Info $chi) + @($chOut))
+  if (Test-Path -LiteralPath $chOut) {
+    $cho = Get-VideoInfo -Path $chOut
+    Check 'chapters carried through encode' ($cho.ChapterCount -eq 2 -and $cho.Chapters[0].Title -eq 'Warm up' -and [math]::Abs($cho.Chapters[1].Start - 0.4) -lt 0.002) "$($cho.ChapterCount) chapters"
+  } else { Check 'chaptered encode muxed' $false }
+}
 $twoV = Join-Path $WorkDir 'synth_two_video.mkv'
 if (Test-Path -LiteralPath $twoV) { Remove-Item -LiteralPath $twoV -Force }
 $null = Invoke-FFmpegCapture -Arguments @('-hide_banner','-nostdin','-v','error','-i',$cvBase,'-i',$cvBase,'-map','0:v','-map','1:v','-map','0:a','-c','copy',$twoV)

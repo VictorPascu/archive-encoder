@@ -55,7 +55,7 @@ function Get-VideoInfo {
   param([Parameter(Mandatory)][string]$Path)
 
   $raw = Invoke-FFprobeJson -Arguments @(
-            '-v','error','-print_format','json','-show_format','-show_streams','--',$Path)
+            '-v','error','-print_format','json','-show_format','-show_streams','-show_chapters','--',$Path)
   if ([string]::IsNullOrWhiteSpace($raw)) { throw "ffprobe returned nothing for: $Path" }
   $j = $raw | ConvertFrom-Json
 
@@ -117,7 +117,27 @@ function Get-VideoInfo {
     }
     $si++
   }
-  $dataCount = @($j.streams | Where-Object codec_type -eq 'data').Count
+  # data streams: kept as a tag list so a caller can tell a chapter track
+  # (QuickTime 'text' -- carried as container chapters, see below) from
+  # genuine opaque data (DVD nav 'dvd_nav_packet', timecode 'tmcd')
+  $dataTags = @($j.streams | Where-Object codec_type -eq 'data' | ForEach-Object {
+    if ($_.PSObject.Properties.Name -contains 'codec_tag_string') { $_.codec_tag_string } else { $_.codec_name } })
+  $dataCount = $dataTags.Count
+  # Chapters: ffmpeg lifts an MP4/MOV chapter track into container chapters and
+  # -map_chapters (default 0) writes them into the output. They are verified
+  # like any other track (count, start, end, title) -- a T25 DVD rip carried 15
+  # of them as a 'text' data stream the encoder was quietly dropping (2026-09-08).
+  $chapters = @()
+  if ($j.PSObject.Properties.Name -contains 'chapters') {
+    foreach ($c in @($j.chapters)) {
+      $ctags = if ($c.PSObject.Properties.Name -contains 'tags') { $c.tags } else { $null }
+      $chapters += [pscustomobject]@{
+        Start = [math]::Max(0.0, [double]$c.start_time)   # MP4 may place chapter 1 before 0; Matroska clamps it
+        End   = [double]$c.end_time
+        Title = $(if ($ctags -and $ctags.PSObject.Properties.Name -contains 'title') { [string]$ctags.title } else { '' })
+      }
+    }
+  }
 
   # rotation lives in stream side data as a negative-degree display matrix
   $rot = 0
@@ -193,6 +213,9 @@ function Get-VideoInfo {
     SubtitleStreams = $subsAll
     HasBitmapSubs   = [bool](@($subsAll | Where-Object Bitmap).Count)
     DataStreams     = $dataCount
+    DataTags        = $dataTags
+    ChapterCount    = $chapters.Count
+    Chapters        = $chapters
     VideoCount      = $realVids.Count      # REAL video streams (cover art excluded)
     AttachedPics    = $pics
     Attachments     = $atts
