@@ -159,8 +159,11 @@ if (Test-Path -LiteralPath $mt) { Remove-Item -LiteralPath $mt -Force }
 $null = Invoke-FFmpegCapture -Arguments @(
   '-hide_banner','-nostdin','-v','error',
   '-f','lavfi','-i','testsrc2=size=640x360:rate=30:duration=2',
-  '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=2',
-  '-f','lavfi','-i','sine=frequency=880:sample_rate=48000:duration=2',
+  # audio deliberately outruns the video by 100 ms, as DVD audio does: a .mkv
+  # output's frame count is estimated from the container duration (the
+  # longest stream) and must NOT be judged against the source's real count
+  '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=2.1',
+  '-f','lavfi','-i','sine=frequency=880:sample_rate=48000:duration=2.1',
   '-map','0:v:0','-map','1:a:0','-map','2:a:0',
   '-c:v','libx264','-preset','ultrafast','-crf','18','-pix_fmt','yuv420p',
   '-c:a','aac','-b:a','128k','-ac','2', $mt)
@@ -184,6 +187,20 @@ if (Test-Path -LiteralPath $mt) {
     Check 'track 0 bit-identical'  $ok0
     Check 'track 1 bit-identical'  $ok1
     Check 'tracks are distinct'    ((Get-AudioStreamMd5 -Path $mt -Index 0) -ne (Get-AudioStreamMd5 -Path $mt -Index 1))
+  }
+  # the same encode into Matroska: no nb_frames, duration = audio's, so the
+  # estimated count is HIGH -- parity must decode the output, not reject it
+  $mkvOut = Join-Path $WorkDir 'synth_multitrack_enc.mkv'
+  if (Test-Path -LiteralPath $mkvOut) { Remove-Item -LiteralPath $mkvOut -Force }
+  $null = Invoke-FFmpegCapture -Arguments (@('-hide_banner','-nostdin','-v','error','-i',$mt) + $maps +
+            (Get-EncoderArgs -Codec 'x265' -Quality 24 -X265Preset 'ultrafast') + (Get-CommonTailArgs) + @($mkvOut))
+  Check '.mkv encode muxed (mp4-only flags ignored)' (Test-Path -LiteralPath $mkvOut)
+  if (Test-Path -LiteralPath $mkvOut) {
+    $mko = Get-VideoInfo -Path $mkvOut
+    Check '.mkv frame count is an estimate' ($mko.FramesEstimated -and $mko.Frames -ne $mi.Frames) "est $($mko.Frames) vs real $($mi.Frames)"
+    $par = Test-FrameParity -SourceInfo $mi -OutputInfo $mko
+    Check 'parity decodes the .mkv output'  $par.Ok $par.Note
+    Check 'Get-EncodedPath resolves .mkv'   ((Get-EncodedPath -EncDir $WorkDir -SourceName 'synth_multitrack_enc.mp4' -Extension '.mkv') -eq $mkvOut)
   }
 }
 

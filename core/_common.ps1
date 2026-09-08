@@ -442,13 +442,23 @@ function Test-FrameParity {
     return @{ Ok = $false; Note = "gap $gap frames exceeds tolerance $tol -- not metadata noise"; DecodedFrames = -1 }
   }
   $decoded = Get-DecodedFrameCount -Path $SourceInfo.Path
-  if ($decoded -ge 0 -and $OutputInfo.Frames -eq $decoded) {
+  # The OUTPUT can be an estimate too: a .mkv output (multi-track sources with
+  # bitmap subtitles) stores no nb_frames, and its container duration is the
+  # LONGEST stream's -- DVD audio runs ~50 ms past the video, so the estimate
+  # came out 2 frames high and a complete encode was held aside as a mismatch
+  # (Focus T25, 2026-09-08). An estimate is never compared against a count.
+  $outFrames = $OutputInfo.Frames; $outNote = ''
+  if ($OutputInfo.PSObject.Properties.Name -contains 'FramesEstimated' -and $OutputInfo.FramesEstimated) {
+    $decodedOut = Get-DecodedFrameCount -Path $OutputInfo.Path
+    if ($decodedOut -ge 0) { $outFrames = $decodedOut; $outNote = ", output estimate $($OutputInfo.Frames) decodes to $decodedOut" }
+  }
+  if ($decoded -ge 0 -and $outFrames -eq $decoded) {
     $why = if ($SourceInfo.FramesEstimated) { 'container stores no frame count, estimate was' } else { 'container claims' }
     return @{ Ok = $true; DecodedFrames = $decoded
-              Note = " ($why $($SourceInfo.Frames), stream decodes to $decoded -- encode complete)" }
+              Note = " ($why $($SourceInfo.Frames), stream decodes to $decoded$outNote -- encode complete)" }
   }
   return @{ Ok = $false; DecodedFrames = $decoded
-            Note = "source decodes to $decoded, output holds $($OutputInfo.Frames)" }
+            Note = "source decodes to $decoded, output holds $outFrames$outNote" }
 }
 
 # --------------------------------------------------------- source <-> encode

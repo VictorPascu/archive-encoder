@@ -131,15 +131,30 @@ foreach ($sf in $srcFiles) {
   # real and the output is judged against that count. Container metadata can
   # overcount (OBS: the final packet, cut at recording stop, decodes to
   # nothing), and an encode holding every decodable frame is complete.
+  # A .mkv OUTPUT has no nb_frames either -- its count is an estimate off the
+  # container duration, which is the longest stream's (DVD audio outruns the
+  # video by ~50 ms). When the output count is an estimate, the output is
+  # decoded for real before it is judged. Never an estimate against a count.
   $framesOk = ($oi.Frames -eq $si.Frames -and $si.Frames -gt 0)
+  $outFrames = $oi.Frames
   if (-not $framesOk -and $oi.Frames -gt 0) {
-    $decodedSrc = Get-DecodedFrameCount -Path $sf.FullName
-    if ($decodedSrc -ge 0 -and $oi.Frames -eq $decodedSrc) {
-      $framesOk = $true
-      $warns.Add("nb_frames_overcount($($si.Frames) claimed, $decodedSrc decodable)")
+    if ($oi.FramesEstimated) {
+      $decodedOut = Get-DecodedFrameCount -Path $encPath
+      if ($decodedOut -ge 0) {
+        $outFrames = $decodedOut
+        $warns.Add("out_frames_decoded($($oi.Frames) estimated, $decodedOut decoded)")
+        if ($outFrames -eq $si.Frames -and $si.Frames -gt 0) { $framesOk = $true }
+      }
+    }
+    if (-not $framesOk) {
+      $decodedSrc = Get-DecodedFrameCount -Path $sf.FullName
+      if ($decodedSrc -ge 0 -and $outFrames -eq $decodedSrc) {
+        $framesOk = $true
+        $warns.Add("nb_frames_overcount($($si.Frames) claimed, $decodedSrc decodable)")
+      }
     }
   }
-  if (-not $framesOk) { $fails.Add("frames($($oi.Frames)vs$($si.Frames))") }
+  if (-not $framesOk) { $fails.Add("frames(${outFrames}vs$($si.Frames))") }
 
   # ---- 3. duration within one frame period (2x tolerance for container rounding)
   $tol      = if ($si.AvgFps -gt 0) { 2.0 / $si.AvgFps } else { 0.1 }

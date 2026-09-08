@@ -109,3 +109,15 @@ encoded into the pipeline; this ledger exists so they never get re-discovered.
    Bitmap subtitles (dvd_subtitle, PGS, DVB) cannot be muxed into MP4, so such
    sources are written as `.mkv` (`Get-OutputExtension`); `Get-EncodedPath`
    resolves either container. Negative control #6 pins the regression.
+
+19. **An output's frame count can be an estimate too** - Test-FrameParity and
+    verify_encoded decoded the SOURCE when counts disagreed, then compared
+    that real count against the output's container number. Fine while every
+    output was MP4 (exact nb_frames). The first `.mkv` output (gotcha #18)
+    stores no nb_frames, so its count is duration x fps - and a Matroska
+    duration is the LONGEST stream's. DVD audio runs ~50 ms past the video,
+    the estimate came out 2 frames high, and a complete 12-minute encode was
+    held aside as FRAME MISMATCH (Focus T25, 2026-09-08). Now an output
+    whose `FramesEstimated` is set is decoded for real before it is judged;
+    the smoke test pins it with audio that outruns the video. Rule: an
+    estimate is never compared against a count, on either side.
