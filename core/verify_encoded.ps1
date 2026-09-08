@@ -209,6 +209,39 @@ foreach ($sf in $srcFiles) {
     }
   }
 
+  # ---- 4c. cover art, attachments, data streams -- carried verbatim or said so.
+  # Cover art (attached_pic) is copied, so its packets hash identical; the
+  # output holds it at 0:v:1.. in source order. Attachments (Matroska fonts /
+  # cover files) are dumped and SHA-256 compared by filename. Data streams are
+  # dropped by design (-dn) and reported, never silent.
+  $picsOk = $null; $attOk = $null
+  if ($si.AttachedPics.Count -gt 0 -or $oi.AttachedPics.Count -gt 0) {
+    $picsOk = $true
+    if ($oi.AttachedPics.Count -ne $si.AttachedPics.Count) {
+      $picsOk = $false; $fails.Add("cover_art_count($($si.AttachedPics.Count) src/$($oi.AttachedPics.Count) out)")
+    }
+    $nCheck = [math]::Min($si.AttachedPics.Count, $oi.AttachedPics.Count)
+    for ($k = 0; $k -lt $nCheck; $k++) {
+      $h1 = Get-StreamPacketMd5 -Path $sf.FullName -Selector "0:v:$($si.AttachedPics[$k].Index)"
+      $h2 = Get-StreamPacketMd5 -Path $encPath     -Selector "0:v:$($oi.AttachedPics[$k].Index)"
+      if (-not ($h1 -and $h2 -and $h1 -eq $h2)) { $picsOk = $false; $fails.Add("cover_art_not_identical(v:$($si.AttachedPics[$k].Index))") }
+    }
+    if ($picsOk) { $warns.Add("cover_art_carried($($si.AttachedPics.Count), metadata_tags relaxed)") }
+  }
+  if ($si.AttachmentCount -gt 0 -or $oi.AttachmentCount -gt 0) {
+    $attOk = $true
+    if ($oi.AttachmentCount -ne $si.AttachmentCount) {
+      $attOk = $false; $fails.Add("attachment_count($($si.AttachmentCount) src/$($oi.AttachmentCount) out)")
+    }
+    $ha = Get-AttachmentHashes -Path $sf.FullName
+    $hb = Get-AttachmentHashes -Path $encPath
+    foreach ($name in $ha.Keys) {
+      if (-not $hb.ContainsKey($name)) { if ($attOk) { $attOk = $false; $fails.Add("attachment_missing($name)") } }
+      elseif ($hb[$name] -ne $ha[$name]) { $attOk = $false; $fails.Add("attachment_not_identical($name)") }
+    }
+  }
+  if ($si.DataStreams -gt 0) { $warns.Add("data_streams_dropped($($si.DataStreams))") }
+
   # ---- 7. orientation (checked before VMAF: cheap, and it gates interpretation)
   $orientOk = ($oi.DisplayW -eq $si.DisplayW -and $oi.DisplayH -eq $si.DisplayH)
   if (-not $orientOk) { $fails.Add("orientation($($oi.DisplayW)x$($oi.DisplayH)vs$($si.DisplayW)x$($si.DisplayH))") }
@@ -282,6 +315,7 @@ foreach ($sf in $srcFiles) {
     decode_ok=$decodeOk; frames_ok=$framesOk; duration_ok=$durOk
     audio_identical=$audioOk; audio_md5=$md5Src
     audio_tracks=$si.AudioCount; subtitle_tracks=$si.SubtitleCount; subtitles_identical=$subsOk
+    cover_art=$si.AttachedPics.Count; cover_art_identical=$picsOk; attachments=$si.AttachmentCount; attachments_identical=$attOk; data_streams_dropped=$si.DataStreams
     vmaf_mean=$(if($v){$v.Mean}); vmaf_p1low=$(if($v){$v.P1Low})
     vmaf_min=$(if($v){$v.Min}); vmaf_frames=$(if($v){$v.FrameCount}); vmaf_ok=$vmafOk
     chroma_ssim_u=$(if($cs){$cs.U}); chroma_ssim_v=$(if($cs){$cs.V}); chroma_ok=$chromaOk

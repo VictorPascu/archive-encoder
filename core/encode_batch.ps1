@@ -70,6 +70,13 @@ foreach ($f in $srcFiles) {
   if ($i.PixFmt -and $okPixFmts -notcontains $i.PixFmt) {
     $notVideo += [pscustomobject]@{ Name=$f.Name; Why="unsupported pixel format '$($i.PixFmt)' (10-bit/HDR? needs manual handling -- NOT encoded to avoid silent quality loss)" }; continue
   }
+  # A second REAL video stream (dual-angle DVD, picture-in-picture) is not
+  # something this pipeline encodes or verifies -- only the first would be
+  # kept, and nothing would say so. Refuse loudly instead. (Cover art is not a
+  # real video stream and is carried by copy -- see Get-StreamMaps.)
+  if ($i.VideoCount -gt 1) {
+    $notVideo += [pscustomobject]@{ Name=$f.Name; Why="multiple video streams ($($i.VideoCount)) -- dual-angle/multi-video needs manual handling, NOT encoded to avoid silently dropping a stream" }; continue
+  }
   $infos += $i
 }
 
@@ -95,11 +102,11 @@ if ($stemClash.Count) {
 
 # Multi-track sources are carried whole: every audio track, every subtitle
 # track, streamcopied and verified per track; bitmap subtitles force .mkv.
-$multi = @($infos | Where-Object { $_.AudioCount -gt 1 -or $_.SubtitleCount -gt 0 })
+$multi = @($infos | Where-Object { $_.AudioCount -gt 1 -or $_.SubtitleCount -gt 0 -or $_.AttachedPics.Count -gt 0 -or $_.AttachmentCount -gt 0 })
 if ($multi.Count) {
-  Write-Host ("  {0} multi-track source(s): all audio + subtitle streams will be streamcopied" -f $multi.Count) -ForegroundColor Cyan
+  Write-Host ("  {0} multi-track source(s): all audio, subtitle, cover-art and attachment streams will be streamcopied" -f $multi.Count) -ForegroundColor Cyan
   foreach ($m in $multi) {
-    Write-Host ("    {0,-40} {1} audio, {2} subtitle -> {3}" -f $m.Name, $m.AudioCount, $m.SubtitleCount, (Get-OutputExtension -Info $m)) -ForegroundColor DarkCyan
+    Write-Host ("    {0,-40} {1} audio, {2} subtitle, {3} cover, {4} attachment -> {5}" -f $m.Name, $m.AudioCount, $m.SubtitleCount, $m.AttachedPics.Count, $m.AttachmentCount, (Get-OutputExtension -Info $m)) -ForegroundColor DarkCyan
   }
 }
 
@@ -125,7 +132,7 @@ if ($DryRun) {
   $maps = Get-StreamMaps -Info $i
   $a = @('-hide_banner','-nostdin','-i',$i.Path) + $maps +
        (Get-EncoderArgs -Codec $Codec -Quality $Quality -X265Preset $X265Preset) +
-       (Get-CommonTailArgs) + @($o)
+       (Get-CommonTailArgs -NoMetadataTags:($i.AttachedPics.Count -gt 0)) + (Get-StreamCopyArgs -Info $i) + @($o)
   Write-Host ""
   Write-Host "ffmpeg $($a -join ' ')"
   Write-Host ""
@@ -182,9 +189,11 @@ foreach ($i in $infos) {
   # every audio and subtitle stream of the source is mapped (a silent video maps
   # none -- nothing is hardcoded); see Get-StreamMaps for why this is not 0:a:0
   $maps = Get-StreamMaps -Info $i
+  # copy directives AFTER the encoder + tail (a later -c:v would override them);
+  # +use_metadata_tags is dropped when cover art rides along (it discards it)
   $encArgs = @('-hide_banner','-nostdin','-v','error','-i',$i.Path) + $maps +
              (Get-EncoderArgs -Codec $Codec -Quality $Quality -X265Preset $X265Preset) +
-             (Get-CommonTailArgs) + @($partOut)
+             (Get-CommonTailArgs -NoMetadataTags:($i.AttachedPics.Count -gt 0)) + (Get-StreamCopyArgs -Info $i) + @($partOut)
 
   $sw  = [Diagnostics.Stopwatch]::StartNew()
   $err = (Invoke-FFmpegCapture -Arguments $encArgs).Text

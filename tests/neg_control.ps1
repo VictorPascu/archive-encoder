@@ -133,9 +133,42 @@ if (Test-Path -LiteralPath $src6) {
   Write-Host "  built 000006 (second audio track silently dropped)"
 }
 
-Write-Host "Expected: ALL SIX must FAIL, each for its own stated reason." -ForegroundColor Yellow
+# --- 7. attachment dropped: a Matroska source with an attachment whose "encode" did not map 0:t.
+$att7 = Join-Path $BadDir 'attachment_for_000007.txt'   # NOT under the corpus prefix -- the verifier would try to probe it as a source
+if (-not (Test-Path -LiteralPath $att7)) { [IO.File]::WriteAllText($att7, ('attachment bytes ' * 40)) }
+$src7 = Join-Path $Corpus '20991112_000007.mkv'
+if (-not (Test-Path -LiteralPath $src7) -and (Test-Path -LiteralPath $src6)) {
+  $null = Invoke-FFmpegCapture -Arguments @('-hide_banner','-nostdin','-v','error','-i',$src6,'-attach',$att7,'-metadata:s:t:0','mimetype=text/plain','-map','0','-c','copy',$src7)
+}
+$o7 = Join-Path $BadDir '20991112_000007.mkv'
+if (Test-Path -LiteralPath $src7) {
+  $null = Invoke-FFmpegCapture -Arguments @(
+    '-hide_banner','-nostdin','-v','error','-i',$src7,'-map','0:v:0','-map','0:a:0','-map','0:a:1',
+    '-c:v','libx265','-preset','ultrafast','-crf','24','-pix_fmt','yuv420p','-tag:v:0','hvc1',
+    '-c:a','copy','-fps_mode','passthrough','-video_track_timescale','90000','-map_metadata','0', $o7)
+  Write-Host "  built 000007 (attachment silently dropped)"
+}
+
+# --- 8. cover art dropped: a source with an attached picture whose "encode" kept only 0:v:0.
+$src8 = Join-Path $Corpus '20991112_000008.mp4'; $png8 = Join-Path $BadDir 'cover_for_000008.png'
+if (-not (Test-Path -LiteralPath $png8)) {
+  $null = Invoke-FFmpegCapture -Arguments @('-hide_banner','-nostdin','-v','error','-f','lavfi','-i','color=c=blue:size=64x64:duration=1','-frames:v','1',$png8)
+}
+if (-not (Test-Path -LiteralPath $src8) -and (Test-Path -LiteralPath $src6)) {
+  $null = Invoke-FFmpegCapture -Arguments @('-hide_banner','-nostdin','-v','error','-i',$src6,'-i',$png8,'-map','0','-map','1','-c','copy','-c:v:1','png','-disposition:v:1','attached_pic',$src8)
+}
+$o8 = Join-Path $BadDir '20991112_000008.mp4'
+if (Test-Path -LiteralPath $src8) {
+  $null = Invoke-FFmpegCapture -Arguments @(
+    '-hide_banner','-nostdin','-v','error','-i',$src8,'-map','0:v:0','-map','0:a:0','-map','0:a:1',
+    '-c:v','libx265','-preset','ultrafast','-crf','24','-pix_fmt','yuv420p','-tag:v:0','hvc1',
+    '-c:a','copy','-fps_mode','passthrough','-video_track_timescale','90000','-map_metadata','0','-movflags','+faststart', $o8)
+  Write-Host "  built 000008 (cover art silently dropped)"
+}
+
+Write-Host "Expected: ALL EIGHT must FAIL, each for its own stated reason." -ForegroundColor Yellow
 Write-Host ""
-& "$PSScriptRoot\..\core\verify_encoded.ps1" -SourceDir $Corpus -EncDir $BadDir -Filter '20991112_*.mp4' `
+& "$PSScriptRoot\..\core\verify_encoded.ps1" -SourceDir $Corpus -EncDir $BadDir -Filter '20991112_*' `
     -ManifestOut (Join-Path $BadDir 'manifest-bad.csv')
 
 Write-Host ""
@@ -148,6 +181,8 @@ $expect = @{
   '20991112_000004.mp4' = 'frames'
   '20991112_000005.mp4' = 'chroma_ssim'
   '20991112_000006.mp4' = 'audio_track_count'
+  '20991112_000007.mkv' = 'attachment_count'
+  '20991112_000008.mp4' = 'cover_art_count'
 }
 $good = 0
 foreach ($k in ($expect.Keys | Sort-Object)) {

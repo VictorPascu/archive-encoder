@@ -91,8 +91,10 @@ Beyond that profile, proven end to end: **OBS screen recordings** (h264,
 including their nb_frames off-by-one - docs/GOTCHAS.md #9), **videos with
 no audio track** (encoded, verified, flagged `no_audio_in_source`), and any
 **8-bit SDR** source with any number of audio and subtitle tracks (every
-track is streamcopied and verified per track; bitmap DVD/PGS subtitles make
-the output `.mkv`, since MP4 cannot hold them) - every file is probed
+track is streamcopied and verified per track; any subtitle track or Matroska
+attachment routes the output to `.mkv`, since MP4 cannot hold them; cover art
+is copied and verified by packet MD5; a second *real* video stream is refused
+loudly rather than dropped) - every file is probed
 individually, nothing assumes a homogeneous folder. For anything else, run
 `..\core\survey.ps1` first and check bit depth, color transfer, audio codec,
 and stream counts.

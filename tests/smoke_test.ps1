@@ -183,7 +183,7 @@ if (Test-Path -LiteralPath $mt) {
   $mtOut = Join-Path $WorkDir 'synth_multitrack_enc.mp4'
   if (Test-Path -LiteralPath $mtOut) { Remove-Item -LiteralPath $mtOut -Force }
   $null = Invoke-FFmpegCapture -Arguments (@('-hide_banner','-nostdin','-v','error','-i',$mt) + $maps +
-            (Get-EncoderArgs -Codec 'x265' -Quality 24 -X265Preset 'ultrafast') + (Get-CommonTailArgs) + @($mtOut))
+            (Get-EncoderArgs -Codec 'x265' -Quality 24 -X265Preset 'ultrafast') + (Get-CommonTailArgs) + (Get-StreamCopyArgs -Info $mi) + @($mtOut))
   Check 'multi-track encode muxed' (Test-Path -LiteralPath $mtOut)
   if (Test-Path -LiteralPath $mtOut) {
     $mo = Get-VideoInfo -Path $mtOut
@@ -199,7 +199,7 @@ if (Test-Path -LiteralPath $mt) {
   $mkvOut = Join-Path $WorkDir 'synth_multitrack_enc.mkv'
   if (Test-Path -LiteralPath $mkvOut) { Remove-Item -LiteralPath $mkvOut -Force }
   $null = Invoke-FFmpegCapture -Arguments (@('-hide_banner','-nostdin','-v','error','-i',$mt) + $maps +
-            (Get-EncoderArgs -Codec 'x265' -Quality 24 -X265Preset 'ultrafast') + (Get-CommonTailArgs) + @($mkvOut))
+            (Get-EncoderArgs -Codec 'x265' -Quality 24 -X265Preset 'ultrafast') + (Get-CommonTailArgs) + (Get-StreamCopyArgs -Info $mi) + @($mkvOut))
   Check '.mkv encode muxed (mp4-only flags ignored)' (Test-Path -LiteralPath $mkvOut)
   if (Test-Path -LiteralPath $mkvOut) {
     $mko = Get-VideoInfo -Path $mkvOut
@@ -209,6 +209,66 @@ if (Test-Path -LiteralPath $mt) {
     Check 'Get-EncodedPath resolves .mkv'   ((Get-EncodedPath -EncDir $WorkDir -SourceName 'synth_multitrack_enc.mp4' -Extension '.mkv') -eq $mkvOut)
   }
 }
+
+# ---------------------------------------------------------------- 5c. cover art, attachments, second video stream
+# Cover art (attached_pic) must be COPIED, not re-encoded, and must survive the
+# MP4 mux -- which means the codec tag scoped to stream 0 and +use_metadata_tags
+# off (it silently discards the copied picture). Matroska attachments must
+# arrive byte-identical. A second REAL video stream must be recognised, so the
+# batch can refuse it instead of dropping it.
+Write-Host ""
+Write-Host "=== Cover art / attachments / second video stream ===" -ForegroundColor Cyan
+$cvBase = Join-Path $WorkDir 'synth_cover_base.mp4'; $cvPng = Join-Path $WorkDir 'synth_cover.png'; $cv = Join-Path $WorkDir 'synth_cover.mp4'
+foreach ($p in @($cvBase, $cvPng, $cv)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+$null = Invoke-FFmpegCapture -Arguments @('-hide_banner','-nostdin','-v','error','-f','lavfi','-i','testsrc2=size=320x240:rate=30:duration=1',
+          '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=1','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac',$cvBase)
+$null = Invoke-FFmpegCapture -Arguments @('-hide_banner','-nostdin','-v','error','-f','lavfi','-i','color=c=red:size=64x64:duration=1','-frames:v','1',$cvPng)
+$null = Invoke-FFmpegCapture -Arguments @('-hide_banner','-nostdin','-v','error','-i',$cvBase,'-i',$cvPng,'-map','0','-map','1','-c','copy','-c:v:1','png','-disposition:v:1','attached_pic',$cv)
+Check 'cover-art source created' (Test-Path -LiteralPath $cv)
+if (Test-Path -LiteralPath $cv) {
+  $ci = Get-VideoInfo -Path $cv
+  Check 'cover art detected, not counted as video' ($ci.AttachedPics.Count -eq 1 -and $ci.VideoCount -eq 1) "pics=$($ci.AttachedPics.Count) video=$($ci.VideoCount)"
+  Check 'cover-art source stays .mp4'  ((Get-OutputExtension -Info $ci) -eq '.mp4')
+  $cvOut = Join-Path $WorkDir 'synth_cover_enc.mp4'
+  if (Test-Path -LiteralPath $cvOut) { Remove-Item -LiteralPath $cvOut -Force }
+  $null = Invoke-FFmpegCapture -Arguments (@('-hide_banner','-nostdin','-v','error','-i',$cv) + (Get-StreamMaps -Info $ci) +
+            (Get-EncoderArgs -Codec 'x265' -Quality 24 -X265Preset 'ultrafast') + (Get-CommonTailArgs -NoMetadataTags:($ci.AttachedPics.Count -gt 0)) +
+            (Get-StreamCopyArgs -Info $ci) + @($cvOut))
+  Check 'cover-art encode muxed' (Test-Path -LiteralPath $cvOut)
+  if (Test-Path -LiteralPath $cvOut) {
+    $co = Get-VideoInfo -Path $cvOut
+    Check 'cover art present in output'   ($co.AttachedPics.Count -eq 1) "pics=$($co.AttachedPics.Count)"
+    Check 'cover art bit-identical'       ((Get-StreamPacketMd5 -Path $cv -Selector "0:v:$($ci.AttachedPics[0].Index)") -eq (Get-StreamPacketMd5 -Path $cvOut -Selector "0:v:$($co.AttachedPics[0].Index)"))
+    Check 'main video tagged hvc1'        ($co.CodecTag -eq 'hvc1') $co.CodecTag
+    Check 'frames preserved beside cover' ($co.Frames -eq $ci.Frames) "$($co.Frames) vs $($ci.Frames)"
+  }
+}
+$atSrc = Join-Path $WorkDir 'synth_attach.mkv'; $atFile = Join-Path $WorkDir 'synth_font.ttf'
+foreach ($p in @($atSrc, $atFile)) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+[IO.File]::WriteAllText($atFile, ('fake font bytes ' * 50))
+$null = Invoke-FFmpegCapture -Arguments @('-hide_banner','-nostdin','-v','error','-i',$cvBase,'-attach',$atFile,'-metadata:s:t:0','mimetype=font/ttf','-map','0','-c','copy',$atSrc)
+Check 'attachment source created' (Test-Path -LiteralPath $atSrc)
+if (Test-Path -LiteralPath $atSrc) {
+  $ai = Get-VideoInfo -Path $atSrc
+  Check 'attachment detected'            ($ai.AttachmentCount -eq 1 -and $ai.Attachments[0].Filename -eq 'synth_font.ttf') "$($ai.AttachmentCount) $($ai.Attachments[0].Filename)"
+  Check 'attachment source -> .mkv'      ((Get-OutputExtension -Info $ai) -eq '.mkv')
+  $atOut = Join-Path $WorkDir 'synth_attach_enc.mkv'
+  if (Test-Path -LiteralPath $atOut) { Remove-Item -LiteralPath $atOut -Force }
+  $null = Invoke-FFmpegCapture -Arguments (@('-hide_banner','-nostdin','-v','error','-i',$atSrc) + (Get-StreamMaps -Info $ai) +
+            (Get-EncoderArgs -Codec 'x265' -Quality 24 -X265Preset 'ultrafast') + (Get-CommonTailArgs) + (Get-StreamCopyArgs -Info $ai) + @($atOut))
+  Check 'attachment encode muxed' (Test-Path -LiteralPath $atOut)
+  if (Test-Path -LiteralPath $atOut) {
+    $ha = Get-AttachmentHashes -Path $atSrc; $hb = Get-AttachmentHashes -Path $atOut
+    Check 'attachment carried byte-identical' ($ha.Count -eq 1 -and $hb.Count -eq 1 -and $ha['synth_font.ttf'] -eq $hb['synth_font.ttf'])
+  }
+}
+$twoV = Join-Path $WorkDir 'synth_two_video.mkv'
+if (Test-Path -LiteralPath $twoV) { Remove-Item -LiteralPath $twoV -Force }
+$null = Invoke-FFmpegCapture -Arguments @('-hide_banner','-nostdin','-v','error','-i',$cvBase,'-i',$cvBase,'-map','0:v','-map','1:v','-map','0:a','-c','copy',$twoV)
+if (Test-Path -LiteralPath $twoV) {
+  $tv = Get-VideoInfo -Path $twoV
+  Check 'second REAL video stream counted' ($tv.VideoCount -eq 2) "VideoCount=$($tv.VideoCount)"
+} else { Check 'two-video source built' $false }
 
 # ---------------------------------------------------------------- 6. guard rail
 Write-Host ""

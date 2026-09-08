@@ -59,9 +59,33 @@ function Get-VideoInfo {
   if ([string]::IsNullOrWhiteSpace($raw)) { throw "ffprobe returned nothing for: $Path" }
   $j = $raw | ConvertFrom-Json
 
-  $v = $j.streams | Where-Object codec_type -eq 'video' | Select-Object -First 1
+  # Video streams split into REAL video and cover art: an "attached_pic" is a
+  # one-frame PNG/JPEG the container presents as a video stream (iTunes-style
+  # cover, podcast art). It must never be treated as THE video -- in some files
+  # it is stream 0 -- and it must never be re-encoded, only copied.
+  $vidsAll = @($j.streams | Where-Object codec_type -eq 'video')
+  $isPic = { param($s) ($s.PSObject.Properties.Name -contains 'disposition') -and ($s.disposition.PSObject.Properties.Name -contains 'attached_pic') -and ([int]$s.disposition.attached_pic -eq 1) }
+  $realVids = @($vidsAll | Where-Object { -not (& $isPic $_) })
+  $v = if ($realVids.Count) { $realVids[0] } else { $vidsAll | Select-Object -First 1 }
   $a = $j.streams | Where-Object codec_type -eq 'audio' | Select-Object -First 1
   if (-not $v) { throw "No video stream in: $Path" }
+  $pics = @(); $vi = 0
+  foreach ($s in $vidsAll) {
+    if (& $isPic $s) { $pics += [pscustomobject]@{ Index = $vi; Codec = $s.codec_name } }   # Index = the N in 0:v:N
+    $vi++
+  }
+  # Matroska attachments (subtitle fonts, cover files): carried with -map 0:t
+  $atts = @(); $ti = 0
+  foreach ($s in @($j.streams | Where-Object codec_type -eq 'attachment')) {
+    $tags = if ($s.PSObject.Properties.Name -contains 'tags') { $s.tags } else { $null }
+    $atts += [pscustomobject]@{
+      Index    = $ti
+      # bare name: ffmpeg stores whatever path was given to -attach, absolute included
+      Filename = $(if ($tags -and $tags.PSObject.Properties.Name -contains 'filename') { Split-Path -Leaf ([string]$tags.filename) } else { "attachment_$ti" })
+      Mimetype = $(if ($tags -and $tags.PSObject.Properties.Name -contains 'mimetype') { $tags.mimetype } else { '' })
+    }
+    $ti++
+  }
 
   # EVERY audio and subtitle stream, with its per-type index (the N in 0:a:N /
   # 0:s:N). A DVD rip carries music+cues / cues-only / commentary as three audio
@@ -169,6 +193,10 @@ function Get-VideoInfo {
     SubtitleStreams = $subsAll
     HasBitmapSubs   = [bool](@($subsAll | Where-Object Bitmap).Count)
     DataStreams     = $dataCount
+    VideoCount      = $realVids.Count      # REAL video streams (cover art excluded)
+    AttachedPics    = $pics
+    Attachments     = $atts
+    AttachmentCount = $atts.Count
     CreationTime = $(if ($j.format.PSObject.Properties.Name -contains 'tags' -and
                          $j.format.tags.PSObject.Properties.Name -contains 'creation_time')
                      { $j.format.tags.creation_time } else { '' })
@@ -188,25 +216,55 @@ function Get-OutputExtension {
      Matroska, which carries every subtitle codec verbatim. Sources without
      subtitles keep the canonical .mp4 (see Get-EncodedPath). #>
   param([Parameter(Mandatory)]$Info)   # from Get-VideoInfo
-  if ($Info.PSObject.Properties.Name -contains 'SubtitleCount' -and [int]$Info.SubtitleCount -gt 0) { return '.mkv' }
+  $n = $Info.PSObject.Properties.Name
+  if ($n -contains 'SubtitleCount'   -and [int]$Info.SubtitleCount   -gt 0) { return '.mkv' }
+  if ($n -contains 'AttachmentCount' -and [int]$Info.AttachmentCount -gt 0) { return '.mkv' }   # MP4 has no attachments
   return '.mp4'
 }
 
 function Get-StreamMaps {
-  <# The -map (and subtitle codec) arguments for a source: the first video
-     stream, EVERY audio stream and EVERY subtitle stream, streamcopied; data
-     streams (DVD navigation packets, timecode tracks) are dropped with -dn.
+  <# The -map arguments for a source: the first REAL video stream, EVERY audio
+     stream, EVERY subtitle stream, every cover-art picture and (Matroska) every
+     attachment. Codec directives for the copied streams live in
+     Get-StreamCopyArgs and must be placed AFTER the encoder args -- see there.
      Before 2026-09-08 this was a hardcoded 0:v:0 + 0:a:0, which quietly threw
      away every audio track but the first on multi-track sources. #>
   param([Parameter(Mandatory)]$Info)   # from Get-VideoInfo
-  $maps = @('-map','0:v:0')
-  $nA = if ($Info.PSObject.Properties.Name -contains 'AudioCount') { [int]$Info.AudioCount } elseif ($Info.AudioCodec) { 1 } else { 0 }
+  $n = $Info.PSObject.Properties.Name
+  # the real video may not be 0:v:0 when cover art comes first in the container
+  $realIdx = 0
+  if ($n -contains 'AttachedPics' -and $Info.AttachedPics.Count) {
+    $picIdx = @($Info.AttachedPics | ForEach-Object { [int]$_.Index })
+    while ($picIdx -contains $realIdx) { $realIdx++ }
+  }
+  $maps = @('-map',"0:v:$realIdx")
+  $nA = if ($n -contains 'AudioCount') { [int]$Info.AudioCount } elseif ($Info.AudioCodec) { 1 } else { 0 }
   for ($k = 0; $k -lt $nA; $k++) { $maps += @('-map',"0:a:$k") }
-  $nS = if ($Info.PSObject.Properties.Name -contains 'SubtitleCount') { [int]$Info.SubtitleCount } else { 0 }
+  $nS = if ($n -contains 'SubtitleCount') { [int]$Info.SubtitleCount } else { 0 }
   for ($k = 0; $k -lt $nS; $k++) { $maps += @('-map',"0:s:$k") }
-  if ($nS -gt 0) { $maps += @('-c:s','copy') }
-  $maps += @('-dn')
+  if ($n -contains 'AttachedPics') { foreach ($p in $Info.AttachedPics) { $maps += @('-map',"0:v:$($p.Index)") } }
+  if ($n -contains 'AttachmentCount' -and [int]$Info.AttachmentCount -gt 0) { $maps += @('-map','0:t') }   # 0:t on a source without attachments is a hard error
   return $maps
+}
+
+function Get-StreamCopyArgs {
+  <# Codec directives for every stream that is carried by copy. These MUST come
+     after Get-EncoderArgs / Get-CommonTailArgs on the command line: ffmpeg lets
+     a later generic '-c:v libx265' override an earlier '-c:v:1 copy', so a
+     cover-art PNG placed before the encoder args got re-encoded as HEVC and
+     the MP4 mux failed (measured 2026-09-08).
+       -c:s copy                       every subtitle track verbatim
+       -c:v:k copy + attached_pic      cover art, k = 1.. in output order
+       -dn                             data streams (DVD nav, timecode) dropped #>
+  param([Parameter(Mandatory)]$Info)   # from Get-VideoInfo
+  $n = $Info.PSObject.Properties.Name; $args = @()
+  if ($n -contains 'SubtitleCount' -and [int]$Info.SubtitleCount -gt 0) { $args += @('-c:s','copy') }
+  if ($n -contains 'AttachedPics') {
+    $k = 1
+    foreach ($p in $Info.AttachedPics) { $args += @("-c:v:$k",'copy',"-disposition:v:$k",'attached_pic'); $k++ }
+  }
+  $args += @('-dn')
+  return $args
 }
 
 # ------------------------------------------------------------- encoder recipes
@@ -223,14 +281,14 @@ function Get-EncoderArgs {
       @('-c:v','libx265','-preset',$X265Preset,'-crf',"$Quality",
         '-pix_fmt','yuv420p',
         '-x265-params','aq-mode=3:aq-strength=0.9:limit-sao=1:bframes=5:rc-lookahead=40',
-        '-tag:v','hvc1')
+        '-tag:v:0','hvc1')   # scoped to the encoded stream: a generic -tag:v also hits a COPIED cover-art stream and the mux fails
     }
     'hevc_nvenc' {
       @('-c:v','hevc_nvenc','-preset','p7','-tune','hq',
         '-rc','vbr','-cq',"$Quality",'-b:v','0','-maxrate','80M','-bufsize','160M',
         '-spatial-aq','1','-temporal-aq','1','-rc-lookahead','32',
         '-bf','4','-b_ref_mode','middle',
-        '-pix_fmt','yuv420p','-tag:v','hvc1')
+        '-pix_fmt','yuv420p','-tag:v:0','hvc1')   # scoped to the encoded stream: a generic -tag:v also hits a COPIED cover-art stream and the mux fails
     }
     'av1_nvenc' {
       @('-c:v','av1_nvenc','-preset','p7','-tune','hq',
@@ -247,7 +305,15 @@ function Get-CommonTailArgs {
        video_track_timescale : matches the source 1/90000 timebase, no rounding drift
        c:a copy              : audio stays bit-for-bit identical
        map_metadata + movflags: carries creation_time, GPS, com.samsung.* tags
-       faststart             : moves the moov atom up front for smooth playback #>
+       faststart             : moves the moov atom up front for smooth playback
+
+     -NoMetadataTags drops +use_metadata_tags: with that flag the MP4 muxer
+     silently DISCARDS a copied cover-art stream (one packet muxed, nothing in
+     the file, exit 0 -- measured 2026-09-08). creation_time and location are
+     standard keys and survive without it; only vendor keys (com.samsung.*)
+     need it, and phone footage never carries cover art. #>
+  param([switch]$NoMetadataTags)
+  $movflags = if ($NoMetadataTags) { '+faststart' } else { '+use_metadata_tags+faststart' }
   @('-c:a','copy',
     # copyinkf: 2020-era OBS .mkv writes AAC packets with NO keyframe flag, and
     # ffmpeg streamcopy silently drops every unflagged packet while waiting for
@@ -259,7 +325,7 @@ function Get-CommonTailArgs {
     '-fps_mode','passthrough',
     '-video_track_timescale','90000',
     '-map_metadata','0',
-    '-movflags','+use_metadata_tags+faststart')
+    '-movflags',$movflags)
 }
 
 # ------------------------------------------------------------------- VMAF
@@ -580,6 +646,22 @@ function Get-AudioStreamMd5 {
   return $null
 }
 
+function Get-StreamPacketMd5 {
+  <# MD5 of the copied packets of ANY stream given a selector such as '0:v:2'
+     (cover art) -- the generic form of Get-AudioStreamMd5. Null when nothing
+     reached the muxer. #>
+  param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Selector)
+  $r = Invoke-FFmpegCapture -Arguments @(
+          '-hide_banner','-nostdin','-v','error','-i',$Path,
+          '-map',$Selector,'-c','copy','-f','md5','-')
+  if ($r.Text -match 'MD5=([0-9a-fA-F]+)') {
+    $md5 = $Matches[1].ToLower()
+    if ($md5 -eq 'd41d8cd98f00b204e9800998ecf8427e') { return $null }
+    return $md5
+  }
+  return $null
+}
+
 function Get-SubtitleStreamMd5 {
   <# MD5 of the COPIED packets of subtitle stream 0:s:Index. Same contract as
      Get-AudioStreamMd5: equal hashes prove the track was carried untouched;
@@ -594,6 +676,36 @@ function Get-SubtitleStreamMd5 {
     return $md5
   }
   return $null
+}
+
+function Get-AttachmentHashes {
+  <# SHA-256 of every Matroska attachment, keyed by filename, obtained by
+     dumping them to a scratch folder (ffmpeg -dump_attachment). Equal maps on
+     source and output prove the fonts / cover files were carried verbatim.
+     Returns an empty hashtable when the file has no attachments. #>
+  param([Parameter(Mandatory)][string]$Path)
+  $out = @{}
+  $info = Get-VideoInfo -Path $Path
+  if (-not $info.AttachmentCount) { return $out }
+  $dir = Join-Path $env:TEMP ("att_" + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  Push-Location $dir
+  try {
+    # each attachment is dumped BY INDEX to a name we choose: dumping by its own
+    # filename tag would write to an absolute path when the tag holds one, and
+    # the wrapper cannot pass the empty-string form of -dump_attachment anyway
+    $dumpArgs = @('-hide_banner','-nostdin','-v','error')
+    foreach ($a in $info.Attachments) { $dumpArgs += @("-dump_attachment:t:$($a.Index)", (Join-Path $dir "att_$($a.Index)")) }
+    $null = Invoke-FFmpegCapture -Arguments ($dumpArgs + @('-i',$Path,'-f','null','-'))
+    foreach ($a in $info.Attachments) {
+      $f = Join-Path $dir "att_$($a.Index)"
+      if (Test-Path -LiteralPath $f) { $out[$a.Filename] = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLower() }
+    }
+  } finally {
+    Pop-Location
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  return $out
 }
 
 # ------------------------------------------------------------------- utility

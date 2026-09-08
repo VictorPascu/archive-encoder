@@ -121,3 +121,21 @@ encoded into the pipeline; this ledger exists so they never get re-discovered.
     whose `FramesEstimated` is set is decoded for real before it is judged;
     the smoke test pins it with audio that outruns the video. Rule: an
     estimate is never compared against a count, on either side.
+
+20. **Cover art and attachments need three things ffmpeg does not tell you** -
+    (1) `-c:v:1 copy` for an attached picture must come AFTER `-c:v libx265`:
+    a later generic `-c:v` overrides an earlier stream-specific one, the PNG
+    gets re-encoded as HEVC and the MP4 mux fails. (2) `-tag:v hvc1` must be
+    `-tag:v:0 hvc1`: the generic form also hits the copied PNG ("Tag hvc1
+    incompatible with mp4v") and the mux fails. (3) `-movflags
+    +use_metadata_tags` makes the MP4 muxer DISCARD a copied cover-art stream
+    with exit 0 - ffmpeg reports "1 packet muxed", the file has no such
+    stream. So cover-art sources drop that flag (`Get-CommonTailArgs
+    -NoMetadataTags`); creation_time and location survive without it. And
+    `-map 0:t` is a hard error on a source with no attachments, so it is added
+    only when `AttachmentCount > 0`. Verified per stream: cover art by packet
+    MD5 (`cover_art_count` / `cover_art_not_identical`), attachments dumped and
+    SHA-256 compared (`attachment_count` / `attachment_missing` /
+    `attachment_not_identical`), a second REAL video stream refused in the
+    survey. Negative controls #7 and #8 pin the two silent-drop cases.
+    All measured on ffmpeg 8.0.1, 2026-09-08.
